@@ -19,7 +19,7 @@ def test_model_has_expected_shapes_and_layers() -> None:
     model = build_model()
 
     assert model.input_shape == (None, 512)
-    assert model.output_shape == (None, 512, len(TAGS))
+    assert model.output_shape == (None, 512, 5)
     embedding = model.get_layer("character_embedding")
     assert embedding.input_dim == 129
     assert embedding.output_dim == 24
@@ -72,7 +72,7 @@ def test_model_trains_on_a_tiny_in_memory_batch() -> None:
     )
 
     assert np.isfinite(history.history["loss"][0])
-    assert model(characters, training=False).shape == (2, 512, len(TAGS))
+    assert model(characters, training=False).shape == (2, 512, 5)
 
 
 def test_seed_configuration_reproduces_initial_weights() -> None:
@@ -100,3 +100,6 @@ def test_saved_model_has_named_serve_signature(tmp_path: Path) -> None:
     assert keyword["characters"].shape == tf.TensorShape((None, 512))
     assert keyword["characters"].dtype == tf.int32
     assert set(signature.structured_outputs) == {"logits"}
+    assert signature.structured_outputs["logits"].shape == tf.TensorShape(
+        (None, 512, 5)
+    )

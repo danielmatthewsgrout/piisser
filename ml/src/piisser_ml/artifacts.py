@@ -119,8 +119,10 @@ def _validate_signature(
 def load_artifact(path: Path) -> LoadedArtifact:
     manifest = _read_manifest(path / "manifest.json")
     saved_model = tf.saved_model.load(str(path / "model"))
-    if "serve" not in saved_model.signatures:
-        raise ValueError("artifact is missing the serve signature")
+    if set(saved_model.signatures) != {"serve"}:
+        raise ValueError(
+            "SavedModel signature names must be exactly the serve signature"
+        )
     signature = saved_model.signatures["serve"]
     _validate_signature(signature)
     return LoadedArtifact(manifest=manifest, signature=signature)

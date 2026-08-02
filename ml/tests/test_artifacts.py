@@ -193,6 +193,21 @@ def test_load_artifact_rejects_missing_serve_signature(
         load_artifact(tmp_path)
 
 
+def test_load_artifact_rejects_extra_saved_model_signatures(
+    tmp_path: Path,
+) -> None:
+    module = _ServingModule()
+    tf.saved_model.save(
+        module,
+        tmp_path / "model",
+        signatures={"serve": module.serve, "predict": module.serve},
+    )
+    write_manifest(tmp_path / "manifest.json", manifest_data())
+
+    with pytest.raises(ValueError, match="signature names"):
+        load_artifact(tmp_path)
+
+
 def test_load_artifact_rejects_wrong_serve_input_name(
     tmp_path: Path,
 ) -> None:

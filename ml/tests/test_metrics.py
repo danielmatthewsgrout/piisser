@@ -52,6 +52,24 @@ def test_metrics_do_not_match_spans_from_different_examples() -> None:
     assert metrics.by_subtype["person"] == EntityMetrics(0.0, 0.0, 0.0)
 
 
+def test_metrics_preserve_duplicate_span_multiplicity() -> None:
+    expected = (
+        (
+            LabeledSpan("person", 0, 3),
+            LabeledSpan("person", 0, 3),
+        ),
+    )
+    actual = ((DetectedSpan("person", 0, 3, 1.0),),)
+
+    metrics = calculate_metrics(expected, actual)
+
+    assert metrics.by_subtype["person"] == EntityMetrics(
+        precision=1.0,
+        recall=0.5,
+        f1=pytest.approx(2 / 3),
+    )
+
+
 def test_metrics_reject_mismatched_example_counts() -> None:
     with pytest.raises(ValueError, match="example counts"):
         calculate_metrics(((LabeledSpan("person", 0, 3),),), ())
