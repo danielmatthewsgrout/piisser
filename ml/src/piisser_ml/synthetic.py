@@ -1,4 +1,5 @@
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from random import Random
 from string import Formatter
 from typing import Literal
@@ -133,12 +134,33 @@ TEST_TEMPLATES = (
     "{person} can be reached by post at {address}.",
 )
 
-HARD_NEGATIVES = (
+TRAIN_HARD_NEGATIVES = (
     "Main Street is closed.",
     "The address field is empty.",
     "Person count: 12.",
     "Ada is a programming language.",
 )
+
+VALIDATION_HARD_NEGATIVES = (
+    "Oak Avenue is blocked.",
+    "No destination was provided.",
+    "Guest total: 12.",
+    "Python is a programming language.",
+)
+
+TEST_HARD_NEGATIVES = (
+    "River Road is under repair.",
+    "The postal field is blank.",
+    "Record count: 12.",
+    "Ruby is a programming language.",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _TemplatePartition:
+    positive: tuple[str, ...]
+    hard_negative: tuple[str, ...]
+
 
 _PERSON_POOLS: dict[Split, tuple[str, ...]] = {
     "train": TRAIN_PERSONS,
@@ -152,10 +174,13 @@ _ADDRESS_POOLS: dict[Split, tuple[str, ...]] = {
     "test": TEST_ADDRESSES,
 }
 
-_TEMPLATE_PARTITIONS: dict[Split, tuple[str, ...]] = {
-    "train": TRAIN_TEMPLATES,
-    "validation": VALIDATION_TEMPLATES,
-    "test": TEST_TEMPLATES,
+_TEMPLATE_PARTITIONS: dict[Split, _TemplatePartition] = {
+    "train": _TemplatePartition(TRAIN_TEMPLATES, TRAIN_HARD_NEGATIVES),
+    "validation": _TemplatePartition(
+        VALIDATION_TEMPLATES,
+        VALIDATION_HARD_NEGATIVES,
+    ),
+    "test": _TemplatePartition(TEST_TEMPLATES, TEST_HARD_NEGATIVES),
 }
 
 _FORMATTER = Formatter()
@@ -207,15 +232,18 @@ def generate_examples(split: Split, count: int, seed: int) -> tuple[Example, ...
     if count < 0:
         raise ValueError("count must be non-negative")
 
-    templates = _TEMPLATE_PARTITIONS[split]
-    schedule = _shuffled_cycle(templates + HARD_NEGATIVES, Random(seed))
+    partition = _TEMPLATE_PARTITIONS[split]
+    schedule = _shuffled_cycle(
+        partition.positive + partition.hard_negative,
+        Random(seed),
+    )
     people = _shuffled_cycle(_PERSON_POOLS[split], Random(seed + 1))
     addresses = _shuffled_cycle(_ADDRESS_POOLS[split], Random(seed + 2))
     examples: list[Example] = []
 
     for _ in range(count):
         pattern = next(schedule)
-        if pattern in HARD_NEGATIVES:
+        if pattern in partition.hard_negative:
             examples.append(Example(pattern, ()))
         else:
             examples.append(_render_template(pattern, people, addresses))

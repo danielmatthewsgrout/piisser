@@ -76,7 +76,7 @@ def test_splits_do_not_share_entity_values() -> None:
     assert generated["train"]["address"].isdisjoint(generated["test"]["address"])
 
 
-def test_splits_use_separate_template_partitions() -> None:
+def test_splits_use_separate_positive_template_partitions() -> None:
     signatures = {}
     for split in ("train", "validation", "test"):
         examples = generate_examples(split, 200, 10)
@@ -88,6 +88,18 @@ def test_splits_use_separate_template_partitions() -> None:
     assert signatures["train"].isdisjoint(signatures["validation"])
     assert signatures["train"].isdisjoint(signatures["test"])
     assert signatures["validation"].isdisjoint(signatures["test"])
+
+
+def test_splits_do_not_share_generated_text() -> None:
+    generated_text = {
+        split: {
+            example.text for example in generate_examples(split, 200, 11)
+        }
+        for split in ("train", "validation", "test")
+    }
+    assert generated_text["train"].isdisjoint(generated_text["validation"])
+    assert generated_text["train"].isdisjoint(generated_text["test"])
+    assert generated_text["validation"].isdisjoint(generated_text["test"])
 
 
 def test_generated_text_is_supported_ascii() -> None:
