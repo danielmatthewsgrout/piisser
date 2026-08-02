@@ -16,6 +16,7 @@ api:
   maxInputBytes: 1048576
   multipartOverheadBytes: 65536
   inferenceTimeout: 5s
+  inferenceReadyTimeout: 120s
   requestsPerMinute: 60
   rateBurst: 10
   rateMaxEntries: 10000

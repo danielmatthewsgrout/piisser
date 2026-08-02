@@ -68,10 +68,7 @@ func run(
 	}
 
 	client := inference.NewClient(settings.InferenceURL, &http.Client{}, 1<<20)
-	readyCtx, readyCancel := context.WithTimeout(ctx, time.Second)
-	err = client.Ready(readyCtx)
-	readyCancel()
-	if err != nil {
+	if err := waitForInference(ctx, client, settings.InferenceReadyTimeout); err != nil {
 		return fmt.Errorf("inference readiness: %w", err)
 	}
 
@@ -123,6 +120,41 @@ func run(
 		return ctx.Err()
 	case err := <-errCh:
 		return err
+	}
+}
+
+func waitForInference(ctx context.Context, client *inference.Client, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var last error
+	for {
+		if err := ctx.Err(); err != nil {
+			if last != nil {
+				return last
+			}
+			return err
+		}
+		probeBudget := time.Second
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			if last != nil {
+				return last
+			}
+			return context.DeadlineExceeded
+		}
+		if remaining < probeBudget {
+			probeBudget = remaining
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, probeBudget)
+		last = client.Ready(probeCtx)
+		cancel()
+		if last == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return last
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 }
 

@@ -47,6 +47,10 @@
           "type": "string",
           "minLength": 1
         },
+        "inferenceReadyTimeout": {
+          "type": "string",
+          "minLength": 1
+        },
         "requestsPerMinute": {
           "type": "integer",
           "minimum": 1

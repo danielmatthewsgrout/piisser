@@ -73,9 +73,10 @@ func TestRunFailsWhenSidecarNotReady(t *testing.T) {
 	err := run(
 		context.Background(),
 		env(map[string]string{
-			"PIISSER_HMAC_KEY_FILE":  keyFile,
-			"PIISSER_INFERENCE_URL":  "http://127.0.0.1" + portSuffix(t, server.URL),
-			"PIISSER_LISTEN_ADDRESS": "127.0.0.1:0",
+			"PIISSER_HMAC_KEY_FILE":           keyFile,
+			"PIISSER_INFERENCE_URL":           "http://127.0.0.1" + portSuffix(t, server.URL),
+			"PIISSER_LISTEN_ADDRESS":          "127.0.0.1:0",
+			"PIISSER_INFERENCE_READY_TIMEOUT": "400ms",
 		}),
 		io.Discard,
 		io.Discard,

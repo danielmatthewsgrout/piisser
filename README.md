@@ -201,6 +201,7 @@ exposed through the Service, Ingress, or Route. The ML sidecar binds to loopback
 | `PIISSER_MAX_INPUT_BYTES` | `1048576` | Maximum input size in bytes |
 | `PIISSER_MULTIPART_OVERHEAD_BYTES` | `65536` | Extra bytes allowed for multipart framing |
 | `PIISSER_INFERENCE_TIMEOUT` | `5s` | Sidecar call deadline |
+| `PIISSER_INFERENCE_READY_TIMEOUT` | `120s` | Startup wait for sidecar `/health/ready` |
 | `PIISSER_REQUESTS_PER_MINUTE` | `60` | Per-source rate limit |
 | `PIISSER_RATE_BURST` | `10` | Rate-limit burst size |
 | `PIISSER_RATE_MAX_ENTRIES` | `10000` | Rate-limiter capacity |

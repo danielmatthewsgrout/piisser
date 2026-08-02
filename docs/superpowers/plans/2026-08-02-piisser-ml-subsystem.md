@@ -4,15 +4,23 @@
 
 **Goal:** Build a deterministic TensorFlow training pipeline and a private in-memory inference service for person and address spans.
 
-**Architecture:** A Python package owns synthetic generation, BIO encoding, model construction, artifact validation, windowed inference, and a loopback-only ASGI service. Training examples stay in memory. The checked-in release artifact contains only the model, manifest, metrics, and model card.
+**Architecture:** A Python package owns synthetic generation, BIO encoding, model construction, artifact validation, windowed inference, and a loopback-only ASGI service. Training examples stay in memory. The checked-in release artifact contains only the model, manifest, metrics, vocabulary, and model card.
 
-**Tech stack:** Python 3.13, TensorFlow 2.21 with CPU execution, NumPy, Starlette, Uvicorn, pytest, Ruff, and uv.
+**Tech stack:** Python 3.13, TensorFlow `<2.21` (locked at 2.20.x) with CPU execution, KerasHub, NumPy, Starlette, Uvicorn, pytest, Ruff, and uv.
+
+> **Architecture amendment (shipped):** The original char-level BiLSTM /
+> 512-byte window design in the task steps below failed synthetic release gates.
+> The released model is a fine-tuned BERT Small (`bert_small_en_uncased`) token
+> classifier with `schema_version: 2`, 128-token windows, 32-token overlap, and an
+> offline vocabulary. Treat the approved design
+> (`docs/superpowers/specs/2026-08-02-piisser-platform-design.md`) and the checked-in
+> `ml/artifacts/` as authoritative for the shipped architecture.
 
 ## Global constraints
 
 - Accept horizontal tab, line feed, carriage return, and bytes `0x20` through `0x7e`.
 - Limit inference bodies to 1 MiB by default.
-- Use 512-character windows with 128-character overlap.
+- Use 128-token windows with 32-token overlap for the shipped BERT Small artifact (historical task text below may still show the superseded 512/128 char windows).
 - Emit only `person` and `address` spans.
 - Apply a default confidence threshold of 0.80.
 - Never log, cache, or write inference content.

@@ -192,7 +192,8 @@ The loader rejects unknown fields, unknown validators, invalid type and subtype 
 
 ### Model
 
-The TensorFlow model is a character-level bidirectional LSTM with a dense BIO tag head. Its labels are:
+The TensorFlow model is a fine-tuned BERT Small token classifier
+(`keras-hub` preset `bert_small_en_uncased`) with a dense BIO tag head. Its labels are:
 
 - `O`
 - `B-PERSON`
@@ -200,9 +201,16 @@ The TensorFlow model is a character-level bidirectional LSTM with a dense BIO ta
 - `B-ADDRESS`
 - `I-ADDRESS`
 
-Character labels remove tokenizer offset ambiguity for ASCII input. Inference divides input into 512-byte windows with 128-byte overlap. It combines per-character probabilities from overlapping windows, selects the highest-confidence label for each character, repairs invalid BIO transitions, and converts labels to spans.
+Training uses the preset tokenizer. The release artifact ships an offline
+`vocabulary.txt` so inference never downloads a tokenizer or model at runtime.
+Inference tokenizes ASCII input into overlapping windows of 128 WordPiece tokens
+with 32-token overlap, runs the SavedModel, maps token tags back to byte spans,
+repairs invalid BIO transitions, and emits `person` and `address` entities.
+Artifact manifests use `schema_version: 2`.
 
-The release artifact is small enough to ship in the inference image and runs on CPU. The runtime never downloads a model.
+The checked-in release artifact runs on CPU inside the inference image. An earlier
+character-level BiLSTM candidate failed the synthetic release gates; BERT Small is
+the shipped architecture.
 
 ### Synthetic generator
 

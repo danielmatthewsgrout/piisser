@@ -17,6 +17,7 @@ type Settings struct {
 	MaxInputBytes          int64
 	MultipartOverheadBytes int64
 	InferenceTimeout       time.Duration
+	InferenceReadyTimeout  time.Duration
 	RequestsPerMinute      int
 	RateBurst              int
 	RateMaxEntries         int
@@ -34,6 +35,7 @@ func Load(getenv func(string) string) (Settings, error) {
 		MaxInputBytes:          1_048_576,
 		MultipartOverheadBytes: 65_536,
 		InferenceTimeout:       5 * time.Second,
+		InferenceReadyTimeout:  120 * time.Second,
 		RequestsPerMinute:      60,
 		RateBurst:              10,
 		RateMaxEntries:         10_000,
@@ -58,6 +60,12 @@ func Load(getenv func(string) string) (Settings, error) {
 		settings.InferenceTimeout, err = time.ParseDuration(raw)
 		if err != nil {
 			return Settings{}, fmt.Errorf("PIISSER_INFERENCE_TIMEOUT: %w", err)
+		}
+	}
+	if raw := getenv("PIISSER_INFERENCE_READY_TIMEOUT"); raw != "" {
+		settings.InferenceReadyTimeout, err = time.ParseDuration(raw)
+		if err != nil {
+			return Settings{}, fmt.Errorf("PIISSER_INFERENCE_READY_TIMEOUT: %w", err)
 		}
 	}
 	if raw := getenv("PIISSER_REQUESTS_PER_MINUTE"); raw != "" {
@@ -215,6 +223,9 @@ func validateLimits(settings Settings) error {
 	}
 	if settings.InferenceTimeout <= 0 {
 		return fmt.Errorf("PIISSER_INFERENCE_TIMEOUT: must be positive")
+	}
+	if settings.InferenceReadyTimeout <= 0 {
+		return fmt.Errorf("PIISSER_INFERENCE_READY_TIMEOUT: must be positive")
 	}
 	if settings.RequestsPerMinute <= 0 {
 		return fmt.Errorf("PIISSER_REQUESTS_PER_MINUTE: must be positive")
