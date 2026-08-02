@@ -32,6 +32,8 @@ type stubDetector struct {
 	calls    int
 	lastCtx  context.Context
 	lastIn   []byte
+	retain   bool
+	retained []byte
 }
 
 func (s *stubDetector) Detect(ctx context.Context, input []byte) (domain.Response, error) {
@@ -39,6 +41,9 @@ func (s *stubDetector) Detect(ctx context.Context, input []byte) (domain.Respons
 	s.calls++
 	s.lastCtx = ctx
 	s.lastIn = append([]byte(nil), input...)
+	if s.retain {
+		s.retained = input
+	}
 	entered := s.entered
 	delay := s.delay
 	err := s.err
@@ -280,6 +285,7 @@ func TestFindASCIIClearsInputAndTimesInference(t *testing.T) {
 			InputHash:        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
 			DetectedEntities: []domain.DetectedEntity{},
 		},
+		retain: true,
 	}
 	settings := testSettings()
 	settings.InferenceTimeout = 20 * time.Millisecond
@@ -304,10 +310,12 @@ func TestFindASCIIClearsInputAndTimesInference(t *testing.T) {
 	if time.Until(deadline) > settings.InferenceTimeout {
 		t.Fatalf("deadline too far: %v", time.Until(deadline))
 	}
-	for _, b := range detector.lastIn {
+	if len(detector.retained) != 6 {
+		t.Fatalf("retained len %d", len(detector.retained))
+	}
+	for i, b := range detector.retained {
 		if b != 0 {
-			// lastIn is a copy; clearing applies to handler buffer after Detect returns
-			break
+			t.Fatalf("input byte %d not cleared: %d", i, b)
 		}
 	}
 }
