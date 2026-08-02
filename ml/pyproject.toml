@@ -1,0 +1,36 @@
+[project]
+name = "piisser-ml"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Daniel Matthews-Grout", email = "dangrout@googlemail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "numpy>=2.5.1",
+    "starlette>=1.3.1",
+    "tensorflow>=2.21.0",
+    "uvicorn>=0.52.1",
+]
+
+[project.scripts]
+piisser-ml = "piisser_ml.app:main"
+
+[build-system]
+requires = ["uv_build>=0.12.1,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.1",
+    "pytest>=9.1.1",
+    "ruff>=0.16.1",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+
+[tool.ruff]
+src = ["src"]
+target-version = "py313"
