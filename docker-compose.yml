@@ -16,6 +16,20 @@ services:
       - "8080:8080"
     environment:
       PIISSER_ML_HOST: "127.0.0.1"
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/health/ready')",
+        ]
+      interval: 2s
+      timeout: 2s
+      retries: 45
+      start_period: 5s
 
   api:
     image: piisser-api:local
@@ -24,7 +38,8 @@ services:
       dockerfile: deploy/docker/api.Dockerfile
     network_mode: "service:ml"
     depends_on:
-      - ml
+      ml:
+        condition: service_healthy
     read_only: true
     cap_drop:
       - ALL
