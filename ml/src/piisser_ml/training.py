@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -13,23 +14,22 @@ import tensorflow as tf
 from keras_hub.models import BertTokenizer
 from tensorflow import keras
 
-from piisser_ml.artifacts import (
-    VOCABULARY_SHA256,
-    LoadedArtifact,
-    load_artifact,
-    load_metrics,
-)
+from piisser_ml.artifacts import LoadedArtifact, load_artifact, load_metrics
 from piisser_ml.bio import TAGS
 from piisser_ml.domain import ArtifactManifest, DetectedSpan, Example, LabeledSpan
 from piisser_ml.metrics import Metrics, calculate_metrics, gate_metrics
 from piisser_ml.model import _export_saved_model, build_model
 from piisser_ml.synthetic import Split, generate_examples
 from piisser_ml.tokenization import (
+    PRESET,
+    SEQUENCE_LENGTH,
+    TOKEN_OVERLAP,
     EncodedDataset,
     TokenByteMapping,
     create_tokenizer,
     decode_token_predictions,
     encode_examples,
+    tokenizer_vocabulary_bytes,
 )
 
 _TRAINING_EXAMPLES = 2_000
@@ -155,11 +155,16 @@ def _model_card(manifest: ArtifactManifest, metrics: Metrics) -> str:
 def _write_artifact(
     path: Path,
     model: keras.Model,
+    tokenizer: BertTokenizer,
     manifest: ArtifactManifest,
     metrics: Metrics,
     exporter: Callable[[keras.Model, Path], None],
 ) -> None:
+    vocabulary = tokenizer_vocabulary_bytes(tokenizer)
+    if hashlib.sha256(vocabulary).hexdigest() != manifest.vocabulary_sha256:
+        raise ValueError("manifest vocabulary checksum does not match tokenizer")
     exporter(model, path / "model")
+    (path / "vocabulary.txt").write_bytes(vocabulary)
     _write_json(path / "manifest.json", asdict(manifest))
     _write_json(path / "metrics.json", asdict(metrics))
     (path / "model-card.md").write_text(
@@ -248,11 +253,13 @@ def train_and_export(output_dir: Path, seed: int) -> ArtifactManifest:
     metrics = dependencies.calculate_metrics(expected, actual)
     dependencies.gate_metrics(metrics)
 
+    vocabulary = tokenizer_vocabulary_bytes(tokenizer)
     manifest = ArtifactManifest(
-        schema_version=1,
-        window_size=512,
-        overlap=128,
-        vocabulary_sha256=VOCABULARY_SHA256,
+        schema_version=2,
+        preset=PRESET,
+        sequence_length=SEQUENCE_LENGTH,
+        token_overlap=TOKEN_OVERLAP,
+        vocabulary_sha256=hashlib.sha256(vocabulary).hexdigest(),
         tags=TAGS,
         training_seed=seed,
     )
@@ -268,6 +275,7 @@ def train_and_export(output_dir: Path, seed: int) -> ArtifactManifest:
         _write_artifact(
             temporary_dir,
             model,
+            tokenizer,
             manifest,
             metrics,
             dependencies.export_saved_model,

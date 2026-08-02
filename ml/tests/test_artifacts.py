@@ -6,9 +6,10 @@ from pathlib import Path
 
 import pytest
 import tensorflow as tf
+from keras_hub.models import BertTokenizer
 
 import piisser_ml.artifacts as artifacts_module
-from piisser_ml.artifacts import VOCABULARY_SHA256, load_artifact
+from piisser_ml.artifacts import load_artifact
 from piisser_ml.bio import TAGS
 from piisser_ml.domain import ArtifactManifest
 
@@ -16,32 +17,80 @@ pytestmark = pytest.mark.filterwarnings(
     "ignore:.*unexpected keyword argument.*:DeprecationWarning"
 )
 
+LOCAL_VOCABULARY = (
+    "[PAD]",
+    "[UNK]",
+    "[CLS]",
+    "[SEP]",
+    "[MASK]",
+    "meet",
+    "ada",
+    "love",
+    "##lace",
+    ".",
+)
+VOCABULARY_BYTES = ("\n".join(LOCAL_VOCABULARY) + "\n").encode()
+VOCABULARY_SHA256 = hashlib.sha256(VOCABULARY_BYTES).hexdigest()
+
 
 class _ServingModule(tf.Module):
     @tf.function(
-        input_signature=[tf.TensorSpec((None, 512), dtype=tf.int32, name="characters")],
+        input_signature=[
+            tf.TensorSpec((None, 128), dtype=tf.int32, name="token_ids"),
+            tf.TensorSpec((None, 128), dtype=tf.int32, name="segment_ids"),
+            tf.TensorSpec((None, 128), dtype=tf.int32, name="padding_mask"),
+        ],
         autograph=False,
     )
-    def serve(self, characters: tf.Tensor) -> dict[str, tf.Tensor]:
-        outside = tf.zeros_like(characters)
+    def serve(
+        self,
+        token_ids: tf.Tensor,
+        segment_ids: tf.Tensor,
+        padding_mask: tf.Tensor,
+    ) -> dict[str, tf.Tensor]:
+        del segment_ids, padding_mask
+        outside = tf.zeros_like(token_ids)
         return {"logits": tf.one_hot(outside, depth=len(TAGS), dtype=tf.float32)}
 
 
 class _WrongInputModule(tf.Module):
     @tf.function(
-        input_signature=[tf.TensorSpec((None, 512), dtype=tf.int32, name="tokens")],
+        input_signature=[
+            tf.TensorSpec((None, 128), dtype=tf.int32, name="token_ids"),
+        ],
         autograph=False,
     )
-    def serve(self, tokens: tf.Tensor) -> dict[str, tf.Tensor]:
-        outside = tf.zeros_like(tokens)
+    def serve(self, token_ids: tf.Tensor) -> dict[str, tf.Tensor]:
+        outside = tf.zeros_like(token_ids)
         return {"logits": tf.one_hot(outside, depth=len(TAGS), dtype=tf.float32)}
+
+
+class _WrongOutputModule(tf.Module):
+    @tf.function(
+        input_signature=[
+            tf.TensorSpec((None, 128), dtype=tf.int32, name="token_ids"),
+            tf.TensorSpec((None, 128), dtype=tf.int32, name="segment_ids"),
+            tf.TensorSpec((None, 128), dtype=tf.int32, name="padding_mask"),
+        ],
+        autograph=False,
+    )
+    def serve(
+        self,
+        token_ids: tf.Tensor,
+        segment_ids: tf.Tensor,
+        padding_mask: tf.Tensor,
+    ) -> dict[str, tf.Tensor]:
+        del segment_ids, padding_mask
+        outside = tf.zeros_like(token_ids)
+        return {"scores": tf.one_hot(outside, depth=len(TAGS), dtype=tf.float32)}
 
 
 def manifest_data() -> dict[str, object]:
     return {
-        "schema_version": 1,
-        "window_size": 512,
-        "overlap": 128,
+        "schema_version": 2,
+        "preset": "bert_small_en_uncased",
+        "sequence_length": 128,
+        "token_overlap": 32,
         "vocabulary_sha256": VOCABULARY_SHA256,
         "tags": list(TAGS),
         "training_seed": 20260802,
@@ -85,35 +134,52 @@ def saved_model_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
 @pytest.fixture
 def artifact_dir(tmp_path: Path, saved_model_dir: Path) -> Path:
     shutil.copytree(saved_model_dir, tmp_path / "model")
+    (tmp_path / "vocabulary.txt").write_bytes(VOCABULARY_BYTES)
     write_manifest(tmp_path / "manifest.json", manifest_data())
     return tmp_path
 
 
-def test_vocabulary_checksum_covers_the_ascii_encoding_contract() -> None:
-    assert VOCABULARY_SHA256 == hashlib.sha256(bytes(range(128))).hexdigest()
-
-
-def test_load_artifact_returns_frozen_manifest_and_signature(
+def test_load_artifact_returns_frozen_manifest_signature_and_local_tokenizer(
     artifact_dir: Path,
 ) -> None:
     loaded = load_artifact(artifact_dir)
 
     assert loaded.manifest == ArtifactManifest(
-        schema_version=1,
-        window_size=512,
-        overlap=128,
+        schema_version=2,
+        preset="bert_small_en_uncased",
+        sequence_length=128,
+        token_overlap=32,
         vocabulary_sha256=VOCABULARY_SHA256,
         tags=TAGS,
         training_seed=20260802,
     )
     with pytest.raises(FrozenInstanceError):
         loaded.manifest = loaded.manifest
+    assert loaded.tokenizer.get_vocabulary() == list(LOCAL_VOCABULARY)
     positional, keyword = loaded.signature.structured_input_signature
     assert positional == ()
-    assert set(keyword) == {"characters"}
-    outputs = loaded.signature(characters=tf.zeros((1, 512), dtype=tf.int32))
+    assert set(keyword) == {"token_ids", "segment_ids", "padding_mask"}
+    inputs = {
+        name: tf.zeros((1, 128), dtype=tf.int32)
+        for name in ("token_ids", "segment_ids", "padding_mask")
+    }
+    outputs = loaded.signature(**inputs)
     assert set(outputs) == {"logits"}
-    assert outputs["logits"].shape == (1, 512, len(TAGS))
+    assert outputs["logits"].shape == (1, 128, len(TAGS))
+
+
+def test_load_artifact_never_fetches_a_preset(
+    artifact_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(*_: object, **__: object) -> BertTokenizer:
+        raise AssertionError("production loading must not fetch a preset")
+
+    monkeypatch.setattr(BertTokenizer, "from_preset", fail)
+
+    loaded = load_artifact(artifact_dir)
+
+    assert loaded.tokenizer.get_vocabulary() == list(LOCAL_VOCABULARY)
 
 
 def test_load_artifact_rejects_unknown_manifest_fields(
@@ -141,16 +207,23 @@ def test_load_artifact_rejects_missing_manifest_fields(
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     (
-        ("schema_version", 2, "schema version"),
-        ("window_size", 511, "window size"),
-        ("overlap", 127, "overlap"),
-        ("vocabulary_sha256", "0" * 64, "vocabulary checksum"),
+        ("schema_version", 1, "schema version"),
+        ("schema_version", True, "schema version"),
+        ("preset", "bert_tiny_en_uncased", "preset"),
+        ("preset", 2, "preset"),
+        ("sequence_length", 127, "sequence length"),
+        ("sequence_length", True, "sequence length"),
+        ("token_overlap", 31, "token overlap"),
+        ("token_overlap", True, "token overlap"),
+        ("vocabulary_sha256", "A" * 64, "vocabulary checksum"),
         (
             "tags",
             ["O", "B-ADDRESS", "I-ADDRESS", "B-PERSON", "I-PERSON"],
             "tags",
         ),
+        ("tags", "O", "tags"),
         ("training_seed", True, "training seed"),
+        ("training_seed", -1, "training seed"),
     ),
 )
 def test_load_artifact_rejects_invalid_manifest_values(
@@ -164,6 +237,22 @@ def test_load_artifact_rejects_invalid_manifest_values(
     write_manifest(artifact_dir / "manifest.json", data)
 
     with pytest.raises(ValueError, match=message):
+        load_artifact(artifact_dir)
+
+
+def test_load_artifact_rejects_vocabulary_checksum_mismatch(
+    artifact_dir: Path,
+) -> None:
+    (artifact_dir / "vocabulary.txt").write_bytes(VOCABULARY_BYTES + b"extra\n")
+
+    with pytest.raises(ValueError, match="vocabulary checksum"):
+        load_artifact(artifact_dir)
+
+
+def test_load_artifact_rejects_missing_vocabulary(artifact_dir: Path) -> None:
+    (artifact_dir / "vocabulary.txt").unlink()
+
+    with pytest.raises(ValueError, match="vocabulary"):
         load_artifact(artifact_dir)
 
 
@@ -182,9 +271,10 @@ def test_load_artifact_rejects_duplicate_manifest_fields(
     (artifact_dir / "manifest.json").write_text(
         f"""
 {{
-  "schema_version": 1,
-  "window_size": 512,
-  "overlap": 128,
+  "schema_version": 2,
+  "preset": "bert_small_en_uncased",
+  "sequence_length": 128,
+  "token_overlap": 32,
   "vocabulary_sha256": "{VOCABULARY_SHA256}",
   "tags": ["O", "B-PERSON", "I-PERSON", "B-ADDRESS", "I-ADDRESS"],
   "training_seed": 1,
@@ -207,6 +297,7 @@ def test_load_artifact_rejects_missing_serve_signature(
         tmp_path / "model",
         signatures={"predict": module.serve},
     )
+    (tmp_path / "vocabulary.txt").write_bytes(VOCABULARY_BYTES)
     write_manifest(tmp_path / "manifest.json", manifest_data())
 
     with pytest.raises(ValueError, match="serve signature"):
@@ -222,24 +313,38 @@ def test_load_artifact_rejects_extra_saved_model_signatures(
         tmp_path / "model",
         signatures={"serve": module.serve, "predict": module.serve},
     )
+    (tmp_path / "vocabulary.txt").write_bytes(VOCABULARY_BYTES)
     write_manifest(tmp_path / "manifest.json", manifest_data())
 
     with pytest.raises(ValueError, match="signature names"):
         load_artifact(tmp_path)
 
 
-def test_load_artifact_rejects_wrong_serve_input_name(
-    tmp_path: Path,
-) -> None:
+def test_load_artifact_rejects_wrong_serve_inputs(tmp_path: Path) -> None:
     module = _WrongInputModule()
     tf.saved_model.save(
         module,
         tmp_path / "model",
         signatures={"serve": module.serve},
     )
+    (tmp_path / "vocabulary.txt").write_bytes(VOCABULARY_BYTES)
     write_manifest(tmp_path / "manifest.json", manifest_data())
 
-    with pytest.raises(ValueError, match="characters input"):
+    with pytest.raises(ValueError, match="inputs"):
+        load_artifact(tmp_path)
+
+
+def test_load_artifact_rejects_wrong_serve_outputs(tmp_path: Path) -> None:
+    module = _WrongOutputModule()
+    tf.saved_model.save(
+        module,
+        tmp_path / "model",
+        signatures={"serve": module.serve},
+    )
+    (tmp_path / "vocabulary.txt").write_bytes(VOCABULARY_BYTES)
+    write_manifest(tmp_path / "manifest.json", manifest_data())
+
+    with pytest.raises(ValueError, match="logits output"):
         load_artifact(tmp_path)
 
 

@@ -7,14 +7,19 @@ import numpy as np
 import tensorflow as tf
 
 from piisser_ml.artifacts import LoadedArtifact
-from piisser_ml.bio import TAGS, decode_bio
+from piisser_ml.bio import TAGS
 from piisser_ml.domain import DetectedSpan
-from piisser_ml.windows import Window, make_windows, merge_probabilities
+from piisser_ml.tokenization import (
+    SEQUENCE_LENGTH,
+    TokenByteMapping,
+    WindowedTokens,
+    build_token_windows,
+    decode_token_predictions,
+    merge_token_probabilities,
+)
 
 _DEFAULT_MAX_INPUT_BYTES = 1_048_576
-_WINDOW_SIZE = 512
-_WINDOW_OVERLAP = 128
-_BATCH_SIZE = 128
+_MODEL_BATCH_SIZE = 32
 _SUPPORTED_CONTROLS = frozenset((0x09, 0x0A, 0x0D))
 _SUPPORTED_SUBTYPES = frozenset(("person", "address"))
 
@@ -64,20 +69,35 @@ class InferenceEngine:
             if not text_copy:
                 return ()
 
-            windows = make_windows(
-                len(text_copy),
-                size=_WINDOW_SIZE,
-                overlap=_WINDOW_OVERLAP,
+            encoded = build_token_windows(
+                text_copy.decode("ascii"),
+                self._artifact.tokenizer,
+                sequence_length=self._artifact.manifest.sequence_length,
+                token_overlap=self._artifact.manifest.token_overlap,
             )
-            window_probabilities = self._infer_windows(text_copy, windows)
-            probabilities = merge_probabilities(
-                windows,
+            if not encoded.windows:
+                return ()
+
+            window_probabilities = self._infer_windows(encoded)
+            probabilities = merge_token_probabilities(
+                encoded,
                 window_probabilities,
-                len(text_copy),
             )
             self._validate_probabilities(probabilities)
-            tag_ids = np.argmax(probabilities, axis=-1).astype(np.int32)
-            spans = decode_bio(tag_ids, probabilities, self._threshold)
+            mappings = tuple(
+                TokenByteMapping(
+                    token_position=index,
+                    byte_start=token.start,
+                    byte_end=token.end,
+                    is_first_subword=True,
+                )
+                for index, token in enumerate(encoded.original_tokens)
+            )
+            spans = decode_token_predictions(
+                probabilities,
+                mappings,
+                self._threshold,
+            )
             return self._validate_spans(spans, len(text_copy))
         finally:
             text_copy[:] = bytes(len(text_copy))
@@ -92,38 +112,42 @@ class InferenceEngine:
 
     def _infer_windows(
         self,
-        text: bytearray,
-        windows: tuple[Window, ...],
+        encoded: WindowedTokens,
     ) -> tuple[np.ndarray, ...]:
         probabilities: list[np.ndarray] = []
-        for batch_start in range(0, len(windows), _BATCH_SIZE):
-            batch_windows = windows[batch_start : batch_start + _BATCH_SIZE]
-            characters = np.zeros(
-                (len(batch_windows), _WINDOW_SIZE),
-                dtype=np.int32,
-            )
+        for batch_start in range(
+            0,
+            len(encoded.windows),
+            _MODEL_BATCH_SIZE,
+        ):
+            batch_windows = encoded.windows[
+                batch_start : batch_start + _MODEL_BATCH_SIZE
+            ]
+            shape = (len(batch_windows), SEQUENCE_LENGTH)
+            token_ids = np.zeros(shape, dtype=np.int32)
+            segment_ids = np.zeros(shape, dtype=np.int32)
+            padding_mask = np.zeros(shape, dtype=np.int32)
             try:
                 for row, window in enumerate(batch_windows):
-                    length = window.end - window.start
-                    source = np.frombuffer(
-                        text,
-                        dtype=np.uint8,
-                        count=length,
-                        offset=window.start,
-                    )
-                    characters[row, :length] = source
-                    characters[row, :length] += 1
-
-                outputs = self._artifact.signature(characters=characters)
+                    token_ids[row] = window.token_ids
+                    segment_ids[row] = window.segment_ids
+                    padding_mask[row] = window.padding_mask
+                outputs = self._artifact.signature(
+                    token_ids=token_ids,
+                    segment_ids=segment_ids,
+                    padding_mask=padding_mask,
+                )
                 batch_probabilities = self._model_probabilities(
                     outputs,
                     len(batch_windows),
                 )
-                for row, window in enumerate(batch_windows):
-                    length = window.end - window.start
-                    probabilities.append(batch_probabilities[row, :length].copy())
+                probabilities.extend(
+                    batch_probabilities[row].copy() for row in range(len(batch_windows))
+                )
             finally:
-                characters.fill(0)
+                token_ids.fill(0)
+                segment_ids.fill(0)
+                padding_mask.fill(0)
         return tuple(probabilities)
 
     @staticmethod
@@ -138,7 +162,7 @@ class InferenceEngine:
             logits = np.asarray(outputs["logits"])
         except (TypeError, ValueError) as error:
             raise ValueError("model logits are malformed") from error
-        expected_shape = (batch_size, _WINDOW_SIZE, len(TAGS))
+        expected_shape = (batch_size, SEQUENCE_LENGTH, len(TAGS))
         if logits.shape != expected_shape:
             raise ValueError("model logits have an invalid shape")
         if logits.dtype != np.float32:
@@ -152,7 +176,7 @@ class InferenceEngine:
 
     @staticmethod
     def _validate_probabilities(probabilities: np.ndarray) -> None:
-        if probabilities.ndim != 2 and probabilities.ndim != 3:
+        if probabilities.ndim not in (2, 3):
             raise ValueError("model probabilities have an invalid shape")
         if probabilities.shape[-1] != len(TAGS):
             raise ValueError("model probabilities have an invalid shape")

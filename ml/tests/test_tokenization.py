@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+import piisser_ml.tokenization as tokenization_module
 from piisser_ml.bio import TAG_TO_ID, TAGS
 from piisser_ml.domain import DetectedSpan, Example, LabeledSpan
 from piisser_ml.tokenization import (
@@ -39,6 +40,26 @@ LOCAL_VOCABULARY = (
 )
 
 
+class RecordingTokenizer:
+    pad_token_id = 0
+    unk_token_id = 1
+    cls_token_id = 2
+    sep_token_id = 3
+    split = False
+
+    def __init__(self, pieces: dict[str, tuple[int, ...]]) -> None:
+        self.pieces = pieces
+        self.batch_sizes: list[int] = []
+
+    def __call__(self, values):
+        rows = values.numpy().tolist()
+        self.batch_sizes.append(len(rows))
+        return [
+            list(self.pieces.get(row[0].decode("ascii"), (self.unk_token_id,)))
+            for row in rows
+        ]
+
+
 @pytest.fixture(scope="module")
 def tokenizer():
     return create_tokenizer(vocabulary=LOCAL_VOCABULARY)
@@ -71,6 +92,123 @@ def test_create_tokenizer_disables_presplitting(tokenizer) -> None:
     assert SEQUENCE_LENGTH == 128
     assert tokenizer.split is False
     assert tokenizer.lowercase is True
+
+
+def test_build_token_windows_uses_whole_pretokens_and_bounded_overlap() -> None:
+    tokenizer = RecordingTokenizer(
+        {
+            "aa": (10, 11),
+            "b": (12,),
+            "cc": (13, 14),
+            "d": (15,),
+            "ee": (16, 17),
+        }
+    )
+
+    encoded = tokenization_module.build_token_windows(
+        "aa b cc d ee",
+        tokenizer,
+        sequence_length=8,
+        token_overlap=3,
+    )
+
+    assert len(encoded.windows) == 2
+    assert tuple(
+        mapping.global_token_index for mapping in encoded.windows[0].first_subwords
+    ) == (0, 1, 2, 3)
+    assert tuple(
+        mapping.global_token_index for mapping in encoded.windows[1].first_subwords
+    ) == (2, 3, 4)
+    assert encoded.windows[0].token_ids == (2, 10, 11, 12, 13, 14, 15, 3)
+    assert encoded.windows[0].padding_mask == (1,) * 8
+    assert encoded.windows[1].token_ids == (2, 13, 14, 15, 16, 17, 3, 0)
+    assert encoded.windows[1].padding_mask == (1, 1, 1, 1, 1, 1, 1, 0)
+    assert encoded.windows[0].segment_ids == (0,) * 8
+
+
+def test_build_token_windows_always_advances_past_unknown_pretoken() -> None:
+    tokenizer = RecordingTokenizer({"long": (10, 11), "known": (12,)})
+
+    encoded = tokenization_module.build_token_windows(
+        "mystery long known",
+        tokenizer,
+        sequence_length=4,
+        token_overlap=2,
+    )
+
+    assert tuple(
+        tuple(mapping.global_token_index for mapping in window.first_subwords)
+        for window in encoded.windows
+    ) == ((0,), (1,), (2,))
+    assert encoded.windows[0].token_ids == (2, 1, 3, 0)
+
+
+def test_build_token_windows_bounds_tokenizer_batches() -> None:
+    tokenizer = RecordingTokenizer({"a": (5,)})
+    text = " ".join("a" for _ in range(10))
+
+    encoded = tokenization_module.build_token_windows(
+        text,
+        tokenizer,
+        tokenizer_batch_size=3,
+    )
+
+    assert tokenizer.batch_sizes == [3, 3, 3, 1]
+    assert len(encoded.original_tokens) == 10
+    assert all(len(window.token_ids) == 128 for window in encoded.windows)
+
+
+def test_build_token_windows_rejects_one_overlong_pretoken() -> None:
+    tokenizer = RecordingTokenizer({"overlong": tuple(range(10, 17))})
+
+    with pytest.raises(ValueError, match="pretoken"):
+        tokenization_module.build_token_windows(
+            "overlong",
+            tokenizer,
+            sequence_length=8,
+            token_overlap=3,
+        )
+
+
+def test_build_token_windows_returns_no_rows_for_whitespace() -> None:
+    tokenizer = RecordingTokenizer({})
+
+    encoded = tokenization_module.build_token_windows(" \t\r\n", tokenizer)
+
+    assert encoded.original_tokens == ()
+    assert encoded.windows == ()
+    assert tokenizer.batch_sizes == []
+
+
+def test_merge_token_probabilities_averages_repeated_global_tokens() -> None:
+    tokenizer = RecordingTokenizer(
+        {
+            "aa": (10, 11),
+            "b": (12,),
+            "cc": (13, 14),
+            "d": (15,),
+            "ee": (16, 17),
+        }
+    )
+    encoded = tokenization_module.build_token_windows(
+        "aa b cc d ee",
+        tokenizer,
+        sequence_length=8,
+        token_overlap=3,
+    )
+    values = []
+    for window_index, window in enumerate(encoded.windows):
+        probabilities = np.zeros((8, len(TAGS)), dtype=np.float32)
+        for mapping in window.first_subwords:
+            probabilities[mapping.token_position, 0] = float(window_index + 1)
+        values.append(probabilities)
+
+    merged = tokenization_module.merge_token_probabilities(
+        encoded,
+        tuple(values),
+    )
+
+    np.testing.assert_array_equal(merged[:, 0], (1.0, 1.0, 1.5, 1.5, 2.0))
 
 
 def test_encode_examples_assigns_labels_only_to_first_subwords(tokenizer) -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -7,26 +8,52 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import tensorflow as tf
+from keras_hub.models import BertBackbone, BertTokenizer
 from tensorflow import keras
 
 from piisser_ml import training
-from piisser_ml.artifacts import VOCABULARY_SHA256
+from piisser_ml.artifacts import load_artifact
 from piisser_ml.bio import TAGS
 from piisser_ml.domain import ArtifactManifest, Example
 from piisser_ml.metrics import EntityMetrics, Metrics
-from piisser_ml.tokenization import EncodedDataset, TokenByteMapping
+from piisser_ml.model import _export_saved_model, build_model
+from piisser_ml.tokenization import (
+    EncodedDataset,
+    TokenByteMapping,
+    create_tokenizer,
+    encode_examples,
+)
+
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:.*unexpected keyword argument.*:DeprecationWarning"
+)
 
 SYNTHETIC_RESULTS_LIMITATION = (
     "Evaluation uses synthetic data only; results do not establish performance "
     "on real-world personal data."
 )
+LOCAL_VOCABULARY = (
+    "[PAD]",
+    "[UNK]",
+    "[CLS]",
+    "[SEP]",
+    "[MASK]",
+    "a",
+    "meet",
+    "ada",
+    ".",
+)
+VOCABULARY_BYTES = ("\n".join(LOCAL_VOCABULARY) + "\n").encode()
+VOCABULARY_SHA256 = hashlib.sha256(VOCABULARY_BYTES).hexdigest()
 
 
 def artifact_manifest(seed: int = 20260802) -> ArtifactManifest:
     return ArtifactManifest(
-        schema_version=1,
-        window_size=512,
-        overlap=128,
+        schema_version=2,
+        preset="bert_small_en_uncased",
+        sequence_length=128,
+        token_overlap=32,
         vocabulary_sha256=VOCABULARY_SHA256,
         tags=TAGS,
         training_seed=seed,
@@ -182,6 +209,11 @@ def test_written_artifact_rejects_missing_model_card_content(
         validate_written_artifact(artifact_dir)
 
 
+class _FakeTokenizer:
+    def get_vocabulary(self) -> list[str]:
+        return list(LOCAL_VOCABULARY)
+
+
 class _FakeModel:
     def __init__(self) -> None:
         self.fit_inputs: dict[str, np.ndarray] | None = None
@@ -241,7 +273,7 @@ def training_dependencies(
     gate_error: Exception | None = None,
     load_error: Exception | None = None,
 ) -> training._TrainingDependencies:
-    tokenizer = object()
+    tokenizer = _FakeTokenizer()
 
     def configure(configured_seed: int) -> None:
         recorder.configured_seeds.append(configured_seed)
@@ -250,13 +282,13 @@ def training_dependencies(
         recorder.generated.append((split, count, split_seed))
         return (Example("A", ()),)
 
-    def create_tokenizer() -> object:
+    def create_tokenizer() -> _FakeTokenizer:
         recorder.tokenizers.append(tokenizer)
         return tokenizer
 
     def encode(
         examples: tuple[Example, ...],
-        supplied_tokenizer: object,
+        supplied_tokenizer: _FakeTokenizer,
     ) -> EncodedDataset:
         assert supplied_tokenizer is tokenizer
         shape = (len(examples), 128)
@@ -371,6 +403,7 @@ def test_train_and_export_orchestrates_bounded_pipeline(
     assert destination == output_dir
     assert not source.exists()
     assert output_dir.is_dir()
+    assert (output_dir / "vocabulary.txt").read_bytes() == VOCABULARY_BYTES
     assert SYNTHETIC_RESULTS_LIMITATION in (output_dir / "model-card.md").read_text(
         encoding="utf-8"
     )
@@ -423,6 +456,49 @@ def test_train_and_export_cleans_temporary_directory_on_validation_failure(
     assert "promote" not in recorder.events
     assert not output_dir.exists()
     assert tuple(tmp_path.glob(".artifact.*")) == ()
+
+
+def test_real_exporter_writer_and_loader_pair_without_preset_fetch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tokenizer = create_tokenizer(vocabulary=LOCAL_VOCABULARY)
+    backbone = BertBackbone(
+        vocabulary_size=len(LOCAL_VOCABULARY),
+        num_layers=1,
+        num_heads=2,
+        hidden_dim=8,
+        intermediate_dim=16,
+        max_sequence_length=128,
+    )
+    model = build_model(backbone=backbone)
+    manifest = artifact_manifest()
+    artifact_dir = tmp_path / "artifact"
+    artifact_dir.mkdir()
+
+    def fail(*_: object, **__: object) -> BertTokenizer:
+        raise AssertionError("preset fetch attempted")
+
+    monkeypatch.setattr(BertTokenizer, "from_preset", fail)
+
+    training._write_artifact(
+        artifact_dir,
+        model,
+        tokenizer,
+        manifest,
+        passing_metrics(),
+        _export_saved_model,
+    )
+    loaded = load_artifact(artifact_dir)
+    encoded = encode_examples((Example("Meet Ada.", ()),), loaded.tokenizer)
+    outputs = loaded.signature(
+        **{name: tf.constant(value) for name, value in encoded.model_inputs().items()}
+    )
+
+    assert (artifact_dir / "vocabulary.txt").read_bytes() == VOCABULARY_BYTES
+    assert loaded.manifest == manifest
+    assert outputs["logits"].shape == (1, 128, len(TAGS))
+    assert outputs["logits"].dtype == tf.float32
 
 
 def test_training_main_uses_documented_defaults(

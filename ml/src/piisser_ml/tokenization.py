@@ -15,6 +15,7 @@ from piisser_ml.domain import DetectedSpan, EntitySubtype, Example
 
 PRESET = "bert_small_en_uncased"
 SEQUENCE_LENGTH = 128
+TOKEN_OVERLAP = 32
 
 _ASCII_TOKEN = re.compile(rb"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*|[^\s]")
 _SUPPORTED_CONTROLS = frozenset((0x09, 0x0A, 0x0D))
@@ -40,6 +41,28 @@ class TokenByteMapping:
     byte_start: int
     byte_end: int
     is_first_subword: bool
+
+
+@dataclass(frozen=True, slots=True)
+class FirstSubwordMapping:
+    token_position: int
+    global_token_index: int
+    byte_start: int
+    byte_end: int
+
+
+@dataclass(frozen=True, slots=True)
+class TokenWindow:
+    token_ids: tuple[int, ...]
+    segment_ids: tuple[int, ...]
+    padding_mask: tuple[int, ...]
+    first_subwords: tuple[FirstSubwordMapping, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class WindowedTokens:
+    original_tokens: tuple[AsciiToken, ...]
+    windows: tuple[TokenWindow, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +98,16 @@ def create_tokenizer(
     if tokenizer.split:
         raise ValueError("BERT tokenizer pre-splitting must be disabled")
     return tokenizer
+
+
+def tokenizer_vocabulary_bytes(tokenizer: BertTokenizer) -> bytes:
+    vocabulary = tuple(tokenizer.get_vocabulary())
+    if not vocabulary or any(
+        not isinstance(token, str) or "\n" in token or "\r" in token
+        for token in vocabulary
+    ):
+        raise ValueError("tokenizer vocabulary is invalid")
+    return ("\n".join(vocabulary) + "\n").encode("utf-8")
 
 
 def pretokenize_ascii(text: str) -> tuple[AsciiToken, ...]:
@@ -160,32 +193,176 @@ def _piece_rows(value: Any) -> list[list[int]]:
     return [[int(piece) for piece in row] for row in rows]
 
 
+def _wordpieces_for_tokens(
+    tokenizer: BertTokenizer,
+    tokens: tuple[AsciiToken, ...],
+    batch_size: int,
+) -> tuple[tuple[int, ...], ...]:
+    if type(batch_size) is not int or batch_size <= 0:
+        raise ValueError("tokenizer batch size must be a positive integer")
+
+    output: list[tuple[int, ...]] = []
+    for batch_start in range(0, len(tokens), batch_size):
+        batch = tokens[batch_start : batch_start + batch_size]
+        grouped_pieces = tokenizer(
+            tf.constant([[token.text] for token in batch], dtype=tf.string)
+        )
+        rows = _piece_rows(grouped_pieces)
+        if len(rows) != len(batch):
+            raise ValueError("WordPiece grouping did not preserve pretoken count")
+        if any(not row for row in rows):
+            raise ValueError("a pretoken produced no WordPiece tokens")
+        output.extend(tuple(row) for row in rows)
+    return tuple(output)
+
+
 def _tokenize_pretokens(
     tokenizer: BertTokenizer,
     tokenized_examples: tuple[tuple[AsciiToken, ...], ...],
 ) -> tuple[tuple[tuple[int, ...], ...], ...]:
     flat_tokens = tuple(
-        token.text for example_tokens in tokenized_examples for token in example_tokens
+        token for example_tokens in tokenized_examples for token in example_tokens
     )
     if not flat_tokens:
         return tuple(() for _ in tokenized_examples)
 
-    grouped_pieces = tokenizer(
-        tf.constant([[token] for token in flat_tokens], dtype=tf.string)
-    )
-    piece_rows = _piece_rows(grouped_pieces)
+    piece_rows = _wordpieces_for_tokens(tokenizer, flat_tokens, 256)
     output: list[tuple[tuple[int, ...], ...]] = []
     cursor = 0
     for example_tokens in tokenized_examples:
         rows = piece_rows[cursor : cursor + len(example_tokens)]
-        pieces = tuple(tuple(row) for row in rows)
-        if any(not row for row in pieces):
-            raise ValueError("a pretoken produced no WordPiece tokens")
-        output.append(pieces)
+        output.append(tuple(rows))
         cursor += len(example_tokens)
     if cursor != len(piece_rows):
         raise ValueError("WordPiece grouping did not preserve pretoken count")
     return tuple(output)
+
+
+def build_token_windows(
+    text: str,
+    tokenizer: BertTokenizer,
+    sequence_length: int = SEQUENCE_LENGTH,
+    token_overlap: int = TOKEN_OVERLAP,
+    tokenizer_batch_size: int = 256,
+) -> WindowedTokens:
+    if type(sequence_length) is not int or sequence_length < 3:
+        raise ValueError("sequence length must be an integer of at least 3")
+    content_capacity = sequence_length - 2
+    if (
+        type(token_overlap) is not int
+        or token_overlap < 0
+        or token_overlap > content_capacity
+    ):
+        raise ValueError("token overlap is invalid")
+
+    original_tokens = pretokenize_ascii(text)
+    wordpieces = _wordpieces_for_tokens(
+        tokenizer,
+        original_tokens,
+        tokenizer_batch_size,
+    )
+    if any(len(pieces) > content_capacity for pieces in wordpieces):
+        raise ValueError("a pretoken exceeds the model window capacity")
+    if not original_tokens:
+        return WindowedTokens(original_tokens=(), windows=())
+
+    windows: list[TokenWindow] = []
+    start = 0
+    while start < len(original_tokens):
+        end = start
+        content_count = 0
+        while (
+            end < len(original_tokens)
+            and content_count + len(wordpieces[end]) <= content_capacity
+        ):
+            content_count += len(wordpieces[end])
+            end += 1
+        if end == start:
+            raise ValueError("a pretoken exceeds the model window capacity")
+
+        content_ids: list[int] = []
+        first_subwords: list[FirstSubwordMapping] = []
+        token_position = 1
+        for global_index in range(start, end):
+            token = original_tokens[global_index]
+            pieces = wordpieces[global_index]
+            first_subwords.append(
+                FirstSubwordMapping(
+                    token_position=token_position,
+                    global_token_index=global_index,
+                    byte_start=token.start,
+                    byte_end=token.end,
+                )
+            )
+            content_ids.extend(pieces)
+            token_position += len(pieces)
+
+        occupied = len(content_ids) + 2
+        padding = sequence_length - occupied
+        windows.append(
+            TokenWindow(
+                token_ids=(
+                    int(tokenizer.cls_token_id),
+                    *content_ids,
+                    int(tokenizer.sep_token_id),
+                    *(int(tokenizer.pad_token_id) for _ in range(padding)),
+                ),
+                segment_ids=(0,) * sequence_length,
+                padding_mask=(1,) * occupied + (0,) * padding,
+                first_subwords=tuple(first_subwords),
+            )
+        )
+        if end == len(original_tokens):
+            break
+
+        next_token_count = len(wordpieces[end])
+        overlap_budget = min(
+            token_overlap,
+            content_capacity - next_token_count,
+        )
+        next_start = end
+        overlap_count = 0
+        while next_start > start:
+            candidate_count = len(wordpieces[next_start - 1])
+            if overlap_count + candidate_count > overlap_budget:
+                break
+            next_start -= 1
+            overlap_count += candidate_count
+        start = end if next_start <= start else next_start
+
+    return WindowedTokens(
+        original_tokens=original_tokens,
+        windows=tuple(windows),
+    )
+
+
+def merge_token_probabilities(
+    encoded: WindowedTokens,
+    values: tuple[np.ndarray, ...],
+) -> np.ndarray:
+    if len(encoded.windows) != len(values):
+        raise ValueError("window and probability counts do not match")
+    if not encoded.original_tokens:
+        if values:
+            raise ValueError("empty tokenization has window probabilities")
+        return np.empty((0, len(TAGS)), dtype=np.float32)
+
+    totals = np.zeros(
+        (len(encoded.original_tokens), len(TAGS)),
+        dtype=np.float32,
+    )
+    counts = np.zeros(len(encoded.original_tokens), dtype=np.int32)
+    for window, probabilities in zip(encoded.windows, values, strict=True):
+        if probabilities.shape != (len(window.token_ids), len(TAGS)):
+            raise ValueError("window probability shape is invalid")
+        for mapping in window.first_subwords:
+            totals[mapping.global_token_index] += probabilities[mapping.token_position]
+            counts[mapping.global_token_index] += 1
+
+    if np.any(counts == 0):
+        raise ValueError("token probabilities have incomplete coverage")
+    totals /= counts[:, np.newaxis]
+    return totals
 
 
 def encode_examples(

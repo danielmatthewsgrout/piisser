@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from math import isfinite
@@ -10,17 +11,24 @@ from pathlib import Path
 from typing import Any
 
 import tensorflow as tf
+from keras_hub.models import BertTokenizer
 
 from piisser_ml.bio import TAGS
 from piisser_ml.domain import ArtifactManifest, EntitySubtype
 from piisser_ml.metrics import EntityMetrics, Metrics, gate_metrics
+from piisser_ml.tokenization import (
+    PRESET,
+    SEQUENCE_LENGTH,
+    TOKEN_OVERLAP,
+    create_tokenizer,
+)
 
-VOCABULARY_SHA256 = hashlib.sha256(bytes(range(128))).hexdigest()
 _MANIFEST_FIELDS = frozenset(
     {
         "schema_version",
-        "window_size",
-        "overlap",
+        "preset",
+        "sequence_length",
+        "token_overlap",
         "vocabulary_sha256",
         "tags",
         "training_seed",
@@ -36,6 +44,7 @@ _ENTITY_METRICS_FIELDS = frozenset({"precision", "recall", "f1"})
 class LoadedArtifact:
     manifest: ArtifactManifest
     signature: tf.types.experimental.ConcreteFunction
+    tokenizer: BertTokenizer
 
 
 def _manifest_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -51,6 +60,13 @@ def _require_integer(data: Mapping[str, Any], field: str) -> int:
     value = data[field]
     if type(value) is not int:
         raise ValueError(f"{field.replace('_', ' ')} must be an integer")
+    return value
+
+
+def _require_string(data: Mapping[str, Any], field: str) -> str:
+    value = data[field]
+    if type(value) is not str:
+        raise ValueError(f"{field.replace('_', ' ')} must be a string")
     return value
 
 
@@ -75,27 +91,33 @@ def _read_manifest(path: Path) -> ArtifactManifest:
         )
 
     schema_version = _require_integer(data, "schema_version")
-    if schema_version != 1:
+    if schema_version != 2:
         raise ValueError("unsupported schema version")
-    window_size = _require_integer(data, "window_size")
-    if window_size != 512:
-        raise ValueError("unsupported window size")
-    overlap = _require_integer(data, "overlap")
-    if overlap != 128:
-        raise ValueError("unsupported overlap")
+    preset = _require_string(data, "preset")
+    if preset != PRESET:
+        raise ValueError("unsupported preset")
+    sequence_length = _require_integer(data, "sequence_length")
+    if sequence_length != SEQUENCE_LENGTH:
+        raise ValueError("unsupported sequence length")
+    token_overlap = _require_integer(data, "token_overlap")
+    if token_overlap != TOKEN_OVERLAP:
+        raise ValueError("unsupported token overlap")
 
-    vocabulary_sha256 = data["vocabulary_sha256"]
-    if vocabulary_sha256 != VOCABULARY_SHA256:
-        raise ValueError("vocabulary checksum mismatch")
+    vocabulary_sha256 = _require_string(data, "vocabulary_sha256")
+    if re.fullmatch(r"[0-9a-f]{64}", vocabulary_sha256) is None:
+        raise ValueError("vocabulary checksum must be lowercase SHA-256")
     raw_tags = data["tags"]
     if not isinstance(raw_tags, list) or tuple(raw_tags) != TAGS:
         raise ValueError("artifact tags do not match")
     training_seed = _require_integer(data, "training_seed")
+    if training_seed < 0:
+        raise ValueError("training seed must be non-negative")
 
     return ArtifactManifest(
         schema_version=schema_version,
-        window_size=window_size,
-        overlap=overlap,
+        preset=preset,
+        sequence_length=sequence_length,
+        token_overlap=token_overlap,
         vocabulary_sha256=vocabulary_sha256,
         tags=tuple(raw_tags),
         training_seed=training_seed,
@@ -106,18 +128,22 @@ def _validate_signature(
     signature: tf.types.experimental.ConcreteFunction,
 ) -> None:
     positional, keyword = signature.structured_input_signature
-    if positional != () or set(keyword) != {"characters"}:
-        raise ValueError("serve signature must define a characters input")
-    characters = keyword["characters"]
-    if characters.shape != tf.TensorShape((None, 512)) or characters.dtype != tf.int32:
-        raise ValueError("serve signature characters input is invalid")
+    input_names = {"token_ids", "segment_ids", "padding_mask"}
+    if positional != () or set(keyword) != input_names:
+        raise ValueError("serve signature inputs do not match")
+    if any(
+        keyword[name].shape != tf.TensorShape((None, SEQUENCE_LENGTH))
+        or keyword[name].dtype != tf.int32
+        for name in input_names
+    ):
+        raise ValueError("serve signature inputs are invalid")
 
     outputs = signature.structured_outputs
     if not isinstance(outputs, Mapping) or set(outputs) != {"logits"}:
-        raise ValueError("serve signature must define logits output")
+        raise ValueError("serve signature must define exactly the logits output")
     logits = outputs["logits"]
     if (
-        logits.shape != tf.TensorShape((None, 512, len(TAGS)))
+        logits.shape != tf.TensorShape((None, SEQUENCE_LENGTH, len(TAGS)))
         or logits.dtype != tf.float32
     ):
         raise ValueError("serve signature logits output is invalid")
@@ -125,6 +151,14 @@ def _validate_signature(
 
 def load_artifact(path: Path) -> LoadedArtifact:
     manifest = _read_manifest(path / "manifest.json")
+    vocabulary_path = path / "vocabulary.txt"
+    try:
+        vocabulary = vocabulary_path.read_bytes()
+    except OSError as error:
+        raise ValueError("vocabulary file is missing") from error
+    if hashlib.sha256(vocabulary).hexdigest() != manifest.vocabulary_sha256:
+        raise ValueError("vocabulary checksum mismatch")
+    tokenizer = create_tokenizer(vocabulary=str(vocabulary_path))
     saved_model = tf.saved_model.load(str(path / "model"))
     if set(saved_model.signatures) != {"serve"}:
         raise ValueError(
@@ -132,7 +166,11 @@ def load_artifact(path: Path) -> LoadedArtifact:
         )
     signature = saved_model.signatures["serve"]
     _validate_signature(signature)
-    return LoadedArtifact(manifest=manifest, signature=signature)
+    return LoadedArtifact(
+        manifest=manifest,
+        signature=signature,
+        tokenizer=tokenizer,
+    )
 
 
 def _strict_metrics_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

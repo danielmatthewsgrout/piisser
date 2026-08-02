@@ -23,12 +23,13 @@ def test_domain_types_are_immutable() -> None:
         span.start = 1
 
 
-def test_manifest_rejects_unknown_schema() -> None:
+def test_manifest_rejects_legacy_schema() -> None:
     with pytest.raises(ValueError, match="schema_version"):
         ArtifactManifest(
-            schema_version=2,
-            window_size=512,
-            overlap=128,
+            schema_version=1,
+            preset="bert_small_en_uncased",
+            sequence_length=128,
+            token_overlap=32,
             vocabulary_sha256="a" * 64,
             tags=("O", "B-PERSON", "I-PERSON", "B-ADDRESS", "I-ADDRESS"),
             training_seed=20260802,

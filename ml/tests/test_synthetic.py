@@ -1,9 +1,10 @@
 from itertools import combinations, pairwise
 from string import ascii_uppercase
 
-from piisser_ml.bio import TAGS, encode_bio
+from piisser_ml.bio import TAGS
 from piisser_ml.domain import Example, LabeledSpan
 from piisser_ml.synthetic import generate_examples
+from piisser_ml.tokenization import pretokenize_ascii
 
 SPLITS = ("train", "validation", "test")
 BOUNDARY_CATEGORIES = {"period", "semicolon", "comma", "space", "newline", "eos"}
@@ -158,10 +159,20 @@ def test_generated_spans_are_valid_and_non_overlapping() -> None:
 
 
 def test_generation_represents_every_bio_tag() -> None:
-    represented = set()
+    represented = {"O"}
     for example in generate_examples("test", 200, 6):
-        represented.update(int(tag) for tag in encode_bio(example.text, example.spans))
-    assert represented == set(range(len(TAGS)))
+        tokens = pretokenize_ascii(example.text)
+        for span in example.spans:
+            subtype = span.sub_type.upper()
+            represented.add(f"B-{subtype}")
+            entity_tokens = [
+                token
+                for token in tokens
+                if span.start <= token.start and token.end <= span.end
+            ]
+            if len(entity_tokens) > 1:
+                represented.add(f"I-{subtype}")
+    assert represented == set(TAGS)
 
 
 def test_hard_negatives_are_varied_shape_matched_and_exact_disjoint() -> None:
