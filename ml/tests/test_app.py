@@ -1,0 +1,419 @@
+from __future__ import annotations
+
+import asyncio
+import resource
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.types import Message, Scope
+
+import piisser_ml.app as app_module
+from piisser_ml.app import create_app, disable_core_dumps
+from piisser_ml.domain import DetectedSpan
+from piisser_ml.settings import Settings
+
+
+class StubEngine:
+    def __init__(
+        self,
+        spans: tuple[DetectedSpan, ...] = (),
+        failure: Exception | None = None,
+    ) -> None:
+        self.spans = spans
+        self.failure = failure
+        self.inputs: list[bytes] = []
+
+    def detect(self, text: bytes) -> tuple[DetectedSpan, ...]:
+        self.inputs.append(text)
+        if self.failure is not None:
+            raise self.failure
+        return self.spans
+
+
+def make_settings(max_input_bytes: int = 1_048_576) -> Settings:
+    return Settings(
+        host="127.0.0.1",
+        port=8091,
+        max_input_bytes=max_input_bytes,
+        confidence_threshold=0.80,
+        artifact_dir="artifacts",
+    )
+
+
+def request_for(
+    engine: StubEngine,
+    method: str,
+    path: str,
+    *,
+    content: bytes | None = None,
+    headers: Mapping[str, str] | None = None,
+    max_input_bytes: int = 1_048_576,
+) -> httpx.Response:
+    async def send() -> httpx.Response:
+        transport = httpx.ASGITransport(
+            app=create_app(engine, make_settings(max_input_bytes))
+        )
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+        ) as client:
+            return await client.request(
+                method,
+                path,
+                content=content,
+                headers=headers,
+            )
+
+    return asyncio.run(send())
+
+
+def test_disable_core_dumps_sets_both_limits_to_zero() -> None:
+    calls: list[tuple[int, tuple[int, int]]] = []
+
+    disable_core_dumps(lambda limit, value: calls.append((limit, value)))
+
+    assert calls == [(resource.RLIMIT_CORE, (0, 0))]
+
+
+def test_disable_core_dumps_propagates_failure() -> None:
+    def fail(_: int, __: tuple[int, int]) -> None:
+        raise OSError("limit denied")
+
+    with pytest.raises(OSError, match="limit denied"):
+        disable_core_dumps(fail)
+
+
+@pytest.mark.parametrize("path", ("/health/live", "/health/ready"))
+def test_health_endpoint_is_available(path: str) -> None:
+    response = request_for(StubEngine(), "GET", path)
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    (None, "text/plain", "application/json"),
+)
+def test_infer_requires_octet_stream(content_type: str | None) -> None:
+    headers = {} if content_type is None else {"content-type": content_type}
+
+    response = request_for(
+        StubEngine(),
+        "POST",
+        "/infer",
+        content=b"PRIVATE",
+        headers=headers,
+    )
+
+    assert response.status_code == 415
+    assert "PRIVATE" not in response.text
+
+
+def test_infer_rejects_empty_input() -> None:
+    engine = StubEngine()
+
+    response = request_for(
+        engine,
+        "POST",
+        "/infer",
+        content=b"",
+        headers={"content-type": "application/octet-stream"},
+    )
+
+    assert response.status_code == 400
+    assert engine.inputs == []
+
+
+def test_infer_accepts_input_at_configured_boundary() -> None:
+    engine = StubEngine()
+    content = b"x" * 1_048_576
+
+    response = request_for(
+        engine,
+        "POST",
+        "/infer",
+        content=content,
+        headers={"content-type": "application/octet-stream"},
+    )
+
+    assert response.status_code == 200
+    assert len(engine.inputs) == 1
+    assert len(engine.inputs[0]) == 1_048_576
+
+
+def test_infer_rejects_input_above_configured_boundary() -> None:
+    engine = StubEngine()
+
+    response = request_for(
+        engine,
+        "POST",
+        "/infer",
+        content=b"x" * (1_048_576 + 1),
+        headers={"content-type": "application/octet-stream"},
+    )
+
+    assert response.status_code == 413
+    assert engine.inputs == []
+
+
+def test_infer_stops_streaming_as_soon_as_limit_is_crossed() -> None:
+    app = create_app(StubEngine(), make_settings(max_input_bytes=4))
+    messages: list[Message] = [
+        {"type": "http.request", "body": b"ABCD", "more_body": True},
+        {"type": "http.request", "body": b"EPRIVATE", "more_body": True},
+        {"type": "http.request", "body": b"UNREAD", "more_body": False},
+    ]
+
+    sent, receive_calls = run_request(app, messages)
+
+    start = next(
+        message for message in sent if message["type"] == "http.response.start"
+    )
+    assert start["status"] == 413
+    assert receive_calls == 2
+
+
+def test_infer_does_not_use_unbounded_body_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fail(_: Request) -> bytes:
+        raise AssertionError("Request.body must not be called")
+
+    monkeypatch.setattr(Request, "body", fail)
+
+    response = request_for(
+        StubEngine(),
+        "POST",
+        "/infer",
+        content=b"Ada",
+        headers={"content-type": "application/octet-stream"},
+    )
+
+    assert response.status_code == 200
+
+
+def test_infer_rejects_unsupported_ascii_without_echoing_input() -> None:
+    marker = b"PRIVATE-\xff"
+    engine = StubEngine()
+
+    response = request_for(
+        engine,
+        "POST",
+        "/infer",
+        content=marker,
+        headers={"content-type": "application/octet-stream"},
+    )
+
+    assert response.status_code == 422
+    assert engine.inputs == []
+    assert "PRIVATE" not in response.text
+
+
+def test_infer_returns_generic_error_without_echoing_input() -> None:
+    marker = b"PRIVATE"
+    engine = StubEngine(failure=RuntimeError("PRIVATE model failure"))
+
+    response = request_for(
+        engine,
+        "POST",
+        "/infer",
+        content=marker,
+        headers={"content-type": "application/octet-stream"},
+    )
+
+    assert response.status_code == 500
+    assert response.json() == {"error": "inference failed"}
+    assert "PRIVATE" not in response.text
+
+
+def test_infer_returns_metadata_only() -> None:
+    marker = b"PRIVATE Ada Lovelace"
+    engine = StubEngine((DetectedSpan("person", 8, 20, 0.99),))
+
+    response = request_for(
+        engine,
+        "POST",
+        "/infer",
+        content=marker,
+        headers={"content-type": "application/octet-stream"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "entities": [
+            {
+                "sub_type": "person",
+                "start": 8,
+                "end": 20,
+                "confidence": 0.99,
+            }
+        ]
+    }
+    assert "PRIVATE" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("engine", "expected_status"),
+    (
+        (StubEngine(), 200),
+        (StubEngine(failure=RuntimeError("failed")), 500),
+    ),
+)
+def test_infer_clears_request_bytearray(
+    monkeypatch: pytest.MonkeyPatch,
+    engine: StubEngine,
+    expected_status: int,
+) -> None:
+    buffers: list[bytearray] = []
+
+    class TrackingBytearray(bytearray):
+        def __init__(self, source: bytes = b"") -> None:
+            super().__init__(source)
+            buffers.append(self)
+
+    monkeypatch.setattr(
+        app_module,
+        "bytearray",
+        TrackingBytearray,
+        raising=False,
+    )
+
+    response = request_for(
+        engine,
+        "POST",
+        "/infer",
+        content=b"PRIVATE",
+        headers={"content-type": "application/octet-stream"},
+    )
+
+    assert response.status_code == expected_status
+    assert len(buffers) == 1
+    assert buffers[0] == bytes(len(buffers[0]))
+
+
+def test_main_loads_artifact_before_serving_on_validated_host(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        host="::1",
+        port=9001,
+        max_input_bytes=321,
+        confidence_threshold=0.91,
+        artifact_dir=str(tmp_path),
+    )
+    artifact = object()
+    engine = StubEngine()
+    server_app = object()
+    events: list[str] = []
+    run_arguments: dict[str, Any] = {}
+
+    def from_env(
+        _: type[Settings],
+        environ: Mapping[str, str],
+    ) -> Settings:
+        assert environ is app_module.os.environ
+        events.append("settings")
+        return settings
+
+    def load(path: Path) -> object:
+        assert path == tmp_path
+        events.append("artifact")
+        return artifact
+
+    def build_engine(loaded: object, threshold: float) -> StubEngine:
+        assert loaded is artifact
+        assert threshold == 0.91
+        events.append("engine")
+        return engine
+
+    def build_app(received_engine: StubEngine, received_settings: Settings) -> object:
+        assert received_engine is engine
+        assert received_settings is settings
+        events.append("app")
+        return server_app
+
+    def run(received_app: object, **kwargs: Any) -> None:
+        assert received_app is server_app
+        events.append("serve")
+        run_arguments.update(kwargs)
+
+    monkeypatch.setattr(
+        app_module,
+        "disable_core_dumps",
+        lambda: events.append("core"),
+    )
+    monkeypatch.setattr(app_module.Settings, "from_env", classmethod(from_env))
+    monkeypatch.setattr(app_module, "load_artifact", load)
+    monkeypatch.setattr(app_module, "InferenceEngine", build_engine)
+    monkeypatch.setattr(app_module, "create_app", build_app)
+    monkeypatch.setattr(app_module.uvicorn, "run", run)
+
+    app_module.main()
+
+    assert events == ["core", "settings", "artifact", "engine", "app", "serve"]
+    assert run_arguments == {
+        "host": "::1",
+        "port": 9001,
+        "access_log": False,
+        "log_level": "warning",
+    }
+
+
+def test_main_stops_when_core_dumps_cannot_be_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail() -> None:
+        raise OSError("limit denied")
+
+    def unexpected(_: type[Settings], __: Mapping[str, str]) -> Settings:
+        raise AssertionError("settings must not be parsed")
+
+    monkeypatch.setattr(app_module, "disable_core_dumps", fail)
+    monkeypatch.setattr(app_module.Settings, "from_env", classmethod(unexpected))
+
+    with pytest.raises(OSError, match="limit denied"):
+        app_module.main()
+
+
+def run_request(
+    app: Starlette,
+    messages: list[Message],
+) -> tuple[list[Message], int]:
+    async def invoke() -> tuple[list[Message], int]:
+        sent: list[Message] = []
+        receive_calls = 0
+        scope: Scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "server": ("127.0.0.1", 8091),
+            "client": ("127.0.0.1", 12345),
+            "scheme": "http",
+            "method": "POST",
+            "root_path": "",
+            "path": "/infer",
+            "raw_path": b"/infer",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/octet-stream")],
+        }
+
+        async def receive() -> Message:
+            nonlocal receive_calls
+            message = messages[receive_calls]
+            receive_calls += 1
+            return message
+
+        async def send(message: Message) -> None:
+            sent.append(message)
+
+        await app(scope, receive, send)
+        return sent, receive_calls
+
+    return asyncio.run(invoke())
