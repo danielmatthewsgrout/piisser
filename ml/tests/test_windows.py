@@ -28,13 +28,10 @@ def test_windows_cover_input_with_overlap() -> None:
         Window(start=384, end=896),
         Window(start=768, end=900),
     )
-    assert all(
-        left.end - right.start == 128
-        for left, right in pairwise(windows)
-    )
-    assert {position for window in windows for position in range(window.start, window.end)} == set(
-        range(900)
-    )
+    assert all(left.end - right.start == 128 for left, right in pairwise(windows))
+    assert {
+        position for window in windows for position in range(window.start, window.end)
+    } == set(range(900))
 
 
 @pytest.mark.parametrize(

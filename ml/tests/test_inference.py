@@ -120,9 +120,7 @@ def test_detect_handles_entity_crossing_window_boundary() -> None:
 
 def test_detect_averages_overlapping_window_probabilities() -> None:
     text = b"x" * 600
-    prepared = list(
-        _prepared_logits(len(text), (LabeledSpan("person", 400, 401),))
-    )
+    prepared = list(_prepared_logits(len(text), (LabeledSpan("person", 400, 401),)))
     _set_confidence(prepared[0], 400, TAG_TO_ID["B-PERSON"], 0.90)
     _set_confidence(prepared[1], 16, TAG_TO_ID["B-PERSON"], 0.72)
     engine = InferenceEngine(_artifact(FakeSignature(tuple(prepared))), 0.80)

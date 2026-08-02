@@ -387,3 +387,55 @@ def test_train_and_export_cleans_temporary_directory_on_validation_failure(
     assert "promote" not in recorder.events
     assert not output_dir.exists()
     assert tuple(tmp_path.glob(".artifact.*")) == ()
+
+
+def test_training_main_uses_documented_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[Path, int]] = []
+    monkeypatch.setattr(
+        training,
+        "train_and_export",
+        lambda output, seed: calls.append((output, seed)),
+    )
+
+    training.main([])
+
+    assert calls == [(Path("artifacts"), 20260802)]
+
+
+def test_training_main_accepts_output_and_seed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[Path, int]] = []
+    monkeypatch.setattr(
+        training,
+        "train_and_export",
+        lambda output, seed: calls.append((output, seed)),
+    )
+    output = tmp_path / "candidate"
+
+    training.main(["--output", str(output), "--seed", "42"])
+
+    assert calls == [(output, 42)]
+
+
+@pytest.mark.parametrize("arguments", (["unexpected"], ["--unknown"]))
+def test_training_main_rejects_undocumented_arguments(arguments: list[str]) -> None:
+    with pytest.raises(SystemExit) as raised:
+        training.main(arguments)
+
+    assert raised.value.code == 2
+
+
+def test_training_main_propagates_metric_gate_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(_: Path, __: int) -> ArtifactManifest:
+        raise ValueError("macro recall below release threshold")
+
+    monkeypatch.setattr(training, "train_and_export", fail)
+
+    with pytest.raises(ValueError, match="macro recall"):
+        training.main([])

@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import tensorflow as tf
 
+import piisser_ml.artifacts as artifacts_module
 from piisser_ml.artifacts import VOCABULARY_SHA256, load_artifact
 from piisser_ml.bio import TAGS
 from piisser_ml.domain import ArtifactManifest
@@ -48,6 +49,25 @@ def manifest_data() -> dict[str, object]:
 
 
 def write_manifest(path: Path, data: object) -> None:
+    path.write_text(
+        json.dumps(data, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+def metrics_data() -> dict[str, object]:
+    return {
+        "macro_precision": 0.95,
+        "macro_recall": 0.95,
+        "macro_f1": 0.95,
+        "by_subtype": {
+            "person": {"precision": 0.95, "recall": 0.95, "f1": 0.95},
+            "address": {"precision": 0.95, "recall": 0.95, "f1": 0.95},
+        },
+    }
+
+
+def write_metrics(path: Path, data: object) -> None:
     path.write_text(
         json.dumps(data, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -221,3 +241,38 @@ def test_load_artifact_rejects_wrong_serve_input_name(
 
     with pytest.raises(ValueError, match="characters input"):
         load_artifact(tmp_path)
+
+
+def test_verify_artifact_loads_model_and_accepts_release_metrics(
+    artifact_dir: Path,
+) -> None:
+    write_metrics(artifact_dir / "metrics.json", metrics_data())
+
+    loaded = artifacts_module.verify_artifact(artifact_dir)
+
+    assert loaded.manifest.training_seed == 20260802
+
+
+def test_verify_artifact_rejects_metrics_below_release_gate(
+    artifact_dir: Path,
+) -> None:
+    metrics = metrics_data()
+    metrics["macro_precision"] = 0.89
+    write_metrics(artifact_dir / "metrics.json", metrics)
+
+    with pytest.raises(ValueError, match="macro precision"):
+        artifacts_module.verify_artifact(artifact_dir)
+
+
+def test_artifact_main_verifies_requested_root(artifact_dir: Path) -> None:
+    write_metrics(artifact_dir / "metrics.json", metrics_data())
+
+    artifacts_module.main(["verify", str(artifact_dir)])
+
+
+@pytest.mark.parametrize("arguments", ([], ["unknown"]))
+def test_artifact_main_requires_verify_subcommand(arguments: list[str]) -> None:
+    with pytest.raises(SystemExit) as raised:
+        artifacts_module.main(arguments)
+
+    assert raised.value.code == 2

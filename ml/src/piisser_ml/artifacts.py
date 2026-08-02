@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +13,7 @@ import tensorflow as tf
 
 from piisser_ml.bio import TAGS
 from piisser_ml.domain import ArtifactManifest
+from piisser_ml.metrics import EntityMetrics, Metrics, gate_metrics
 
 VOCABULARY_SHA256 = hashlib.sha256(bytes(range(128))).hexdigest()
 _MANIFEST_FIELDS = frozenset(
@@ -23,6 +26,10 @@ _MANIFEST_FIELDS = frozenset(
         "training_seed",
     }
 )
+_METRICS_FIELDS = frozenset(
+    {"macro_precision", "macro_recall", "macro_f1", "by_subtype"}
+)
+_ENTITY_METRICS_FIELDS = frozenset({"precision", "recall", "f1"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,3 +133,96 @@ def load_artifact(path: Path) -> LoadedArtifact:
     signature = saved_model.signatures["serve"]
     _validate_signature(signature)
     return LoadedArtifact(manifest=manifest, signature=signature)
+
+
+def _strict_metrics_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate metrics field: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_non_finite_constant(_: str) -> None:
+    raise ValueError("metrics values must be finite")
+
+
+def _require_metrics_fields(
+    value: object,
+    expected: frozenset[str],
+    context: str,
+) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != expected:
+        raise ValueError(f"{context} metrics fields do not match")
+    return value
+
+
+def _metric_value(value: object, field: str) -> float:
+    if type(value) not in (int, float) or not isfinite(value):
+        raise ValueError(f"{field} metrics value must be finite")
+    return float(value)
+
+
+def load_metrics(path: Path) -> Metrics:
+    try:
+        data = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_strict_metrics_object,
+            parse_constant=_reject_non_finite_constant,
+        )
+    except OSError as error:
+        raise ValueError("metrics file is missing") from error
+
+    root = _require_metrics_fields(data, _METRICS_FIELDS, "aggregate")
+    raw_by_subtype = _require_metrics_fields(
+        root["by_subtype"],
+        frozenset({"person", "address"}),
+        "subtype",
+    )
+    by_subtype = {}
+    for sub_type in ("person", "address"):
+        raw_metrics = _require_metrics_fields(
+            raw_by_subtype[sub_type],
+            _ENTITY_METRICS_FIELDS,
+            sub_type,
+        )
+        by_subtype[sub_type] = EntityMetrics(
+            precision=_metric_value(
+                raw_metrics["precision"],
+                f"{sub_type} precision",
+            ),
+            recall=_metric_value(raw_metrics["recall"], f"{sub_type} recall"),
+            f1=_metric_value(raw_metrics["f1"], f"{sub_type} f1"),
+        )
+
+    metrics = Metrics(
+        macro_precision=_metric_value(
+            root["macro_precision"],
+            "macro precision",
+        ),
+        macro_recall=_metric_value(root["macro_recall"], "macro recall"),
+        macro_f1=_metric_value(root["macro_f1"], "macro f1"),
+        by_subtype=by_subtype,
+    )
+    gate_metrics(metrics)
+    return metrics
+
+
+def verify_artifact(path: Path) -> LoadedArtifact:
+    loaded = load_artifact(path)
+    load_metrics(path / "metrics.json")
+    return loaded
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="python -m piisser_ml.artifacts")
+    subparsers = parser.add_subparsers(required=True)
+    verify_parser = subparsers.add_parser("verify")
+    verify_parser.add_argument("artifact_root", type=Path)
+    arguments = parser.parse_args(argv)
+    verify_artifact(arguments.artifact_root)
+
+
+if __name__ == "__main__":
+    main()

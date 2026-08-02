@@ -92,9 +92,7 @@ def test_splits_use_separate_positive_template_partitions() -> None:
 
 def test_splits_do_not_share_generated_text() -> None:
     generated_text = {
-        split: {
-            example.text for example in generate_examples(split, 200, 11)
-        }
+        split: {example.text for example in generate_examples(split, 200, 11)}
         for split in ("train", "validation", "test")
     }
     assert generated_text["train"].isdisjoint(generated_text["validation"])
@@ -155,7 +153,9 @@ def test_training_arrays_encode_and_pad_examples() -> None:
     first_length = len(examples[0].text)
     np.testing.assert_array_equal(
         characters[0, :first_length],
-        np.array([ord(character) + 1 for character in examples[0].text], dtype=np.int32),
+        np.array(
+            [ord(character) + 1 for character in examples[0].text], dtype=np.int32
+        ),
     )
     np.testing.assert_array_equal(
         labels[0, :first_length],

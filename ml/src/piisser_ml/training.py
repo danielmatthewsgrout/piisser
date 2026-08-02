@@ -1,22 +1,26 @@
+import argparse
 import json
 import os
 import random
 import shutil
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
-from math import isfinite
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import tensorflow as tf
 from tensorflow import keras
 
-from piisser_ml.artifacts import VOCABULARY_SHA256, LoadedArtifact, load_artifact
+from piisser_ml.artifacts import (
+    VOCABULARY_SHA256,
+    LoadedArtifact,
+    load_artifact,
+    load_metrics,
+)
 from piisser_ml.bio import TAGS, decode_bio
 from piisser_ml.domain import ArtifactManifest, DetectedSpan, Example, LabeledSpan
-from piisser_ml.metrics import EntityMetrics, Metrics, calculate_metrics, gate_metrics
+from piisser_ml.metrics import Metrics, calculate_metrics, gate_metrics
 from piisser_ml.model import _export_saved_model, build_model
 from piisser_ml.synthetic import generate_examples, training_arrays
 
@@ -30,10 +34,6 @@ _SYNTHETIC_RESULTS_LIMITATION = (
     "Evaluation uses synthetic data only; results do not establish performance "
     "on real-world personal data."
 )
-_METRICS_FIELDS = frozenset(
-    {"macro_precision", "macro_recall", "macro_f1", "by_subtype"}
-)
-_ENTITY_METRICS_FIELDS = frozenset({"precision", "recall", "f1"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,80 +100,6 @@ def _write_json(path: Path, value: object) -> None:
     )
 
 
-def _strict_metrics_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate metrics field: {key}")
-        result[key] = value
-    return result
-
-
-def _reject_non_finite_constant(_: str) -> None:
-    raise ValueError("metrics values must be finite")
-
-
-def _require_metrics_fields(
-    value: object,
-    expected: frozenset[str],
-    context: str,
-) -> dict[str, Any]:
-    if not isinstance(value, dict) or set(value) != expected:
-        raise ValueError(f"{context} metrics fields do not match")
-    return value
-
-
-def _metric_value(value: object, field: str) -> float:
-    if type(value) not in (int, float) or not isfinite(value):
-        raise ValueError(f"{field} metrics value must be finite")
-    return float(value)
-
-
-def _read_metrics(path: Path) -> Metrics:
-    try:
-        data = json.loads(
-            path.read_text(encoding="utf-8"),
-            object_pairs_hook=_strict_metrics_object,
-            parse_constant=_reject_non_finite_constant,
-        )
-    except OSError as error:
-        raise ValueError("metrics file is missing") from error
-
-    root = _require_metrics_fields(data, _METRICS_FIELDS, "aggregate")
-    raw_by_subtype = _require_metrics_fields(
-        root["by_subtype"],
-        frozenset({"person", "address"}),
-        "subtype",
-    )
-    by_subtype = {}
-    for sub_type in ("person", "address"):
-        raw_metrics = _require_metrics_fields(
-            raw_by_subtype[sub_type],
-            _ENTITY_METRICS_FIELDS,
-            sub_type,
-        )
-        by_subtype[sub_type] = EntityMetrics(
-            precision=_metric_value(
-                raw_metrics["precision"],
-                f"{sub_type} precision",
-            ),
-            recall=_metric_value(raw_metrics["recall"], f"{sub_type} recall"),
-            f1=_metric_value(raw_metrics["f1"], f"{sub_type} f1"),
-        )
-
-    metrics = Metrics(
-        macro_precision=_metric_value(
-            root["macro_precision"],
-            "macro precision",
-        ),
-        macro_recall=_metric_value(root["macro_recall"], "macro recall"),
-        macro_f1=_metric_value(root["macro_f1"], "macro f1"),
-        by_subtype=by_subtype,
-    )
-    gate_metrics(metrics)
-    return metrics
-
-
 def _validate_written_artifact(
     path: Path,
     expected_manifest: ArtifactManifest,
@@ -182,7 +108,7 @@ def _validate_written_artifact(
     loaded = artifact_loader(path)
     if loaded.manifest != expected_manifest:
         raise ValueError("written manifest did not validate")
-    _read_metrics(path / "metrics.json")
+    load_metrics(path / "metrics.json")
     try:
         model_card = (path / "model-card.md").read_text(encoding="utf-8")
     except OSError as error:
@@ -338,3 +264,11 @@ def train_and_export(output_dir: Path, seed: int) -> ArtifactManifest:
         raise
 
     return manifest
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="piisser-train")
+    parser.add_argument("--output", type=Path, default=Path("artifacts"))
+    parser.add_argument("--seed", type=int, default=20260802)
+    arguments = parser.parse_args(argv)
+    train_and_export(arguments.output, arguments.seed)

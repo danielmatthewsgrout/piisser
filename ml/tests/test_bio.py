@@ -72,9 +72,7 @@ def test_encode_rejects_out_of_bounds_spans(span: LabeledSpan) -> None:
 def test_decode_repairs_leading_inside_tag() -> None:
     tags = np.array([TAG_TO_ID["I-PERSON"], TAG_TO_ID["I-PERSON"]])
     probabilities = one_hot(tags, len(TAGS))
-    assert decode_bio(tags, probabilities, 0.80) == (
-        DetectedSpan("person", 0, 2, 1.0),
-    )
+    assert decode_bio(tags, probabilities, 0.80) == (DetectedSpan("person", 0, 2, 1.0),)
 
 
 def test_decode_repairs_inside_tag_after_different_subtype() -> None:

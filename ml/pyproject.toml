@@ -16,6 +16,7 @@ dependencies = [
 
 [project.scripts]
 piisser-ml = "piisser_ml.app:main"
+piisser-train = "piisser_ml.training:main"
 
 [build-system]
 requires = ["uv_build>=0.12.1,<0.13.0"]
