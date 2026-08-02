@@ -2,61 +2,74 @@
 
 ## Objective
 
-Provide an API for applications to send data to be checked for sensitive and personal information.  The API will respond with the locations of the sensistive data, not the data itself.
+Provide an API for applications to send bounded ASCII text and receive the byte
+locations of sensitive and personal information. The API returns spans and keyed
+digests, never the matched values.
 
-The system must be secure.  No input can be saved on file system or cache.  Data must only exist in memory as long as needed to perform operations.
+The system must not persist request content. Data exists in memory only for the
+duration of processing.
+
+For the full architecture, API contract, detection flow, deployment model, and
+acceptance criteria, see the approved platform design:
+[docs/superpowers/specs/2026-08-02-piisser-platform-design.md](superpowers/specs/2026-08-02-piisser-platform-design.md).
+
+Operator setup, configuration, and cluster installation are documented in the
+repository [README.md](../README.md).
 
 ## Technology
 
-Deployment: Docker, K8s, Openshift
-API Service: Golang
-Model: Tensorflow
-Training: Python
+| Layer | Choice |
+| --- | --- |
+| Deployment | Docker, Kubernetes, OpenShift (Helm chart) |
+| API gateway | Go |
+| Inference | Python, TensorFlow |
+| Training | Python (offline) |
 
 ## Safety
 
-* Rate limits
-* Size limit on input per endpoint type - e.g. text
-* Approach is minimal lifespan of data - it must be purged as soon as it is no longer needed.  No persistence.
+- Rate and concurrency limits per replica
+- Configurable input size limit (default 1 MiB)
+- Minimal lifespan of request data in memory; no intentional persistence
+- Physical-memory erasure is not guaranteed (see approved design)
 
 ## Detection
 
-Two Phase:
+Two phases run on every accepted request:
 
-1) Regular Expressions, configured in JSON file in codebase
-2) Model based - detects named entities that are Pro Nouns, addresses, and other PII
+1. Regular expressions — configured in a JSON rule file (`api/internal/patterns/default.json`; overridable at startup)
+2. Model inference — detects `person` and `address` spans via a loopback TensorFlow sidecar
 
-## Regular Expression Configuration
+Regex handles entities with stable syntax (`email`, `phone`, `ip_address`, `payment_card`, `api_secret`). The model handles less deterministic text.
 
-```json
-[
-    {"name":"name of pattern", "pattern","regular expression"}
-]
-```
+## API summary
 
-## API
+| Item | Value |
+| --- | --- |
+| Detection endpoint | `POST /api/v1/find/ascii` |
+| Request | `multipart/form-data` with one part named `input` |
+| Swagger UI | `/api/v1/docs` |
+| OpenAPI | `/api/v1/openapi.json` |
+| Liveness | `/health/live` |
+| Readiness | `/health/ready` |
 
-### Sagger Docs
-
-/api/v1/docs
-
-## Request
-
-/api/v1/find/ascii
-
-Assumes innput is plain ASCII - i.e. text file.
-
-POST with multipart body.  The body is the text to search for PII
-
-### API Response Format
+### Response shape
 
 ```json
 {
-    "innput_hash":"a1dd1d1dsdsad23",
-    "bytes_processed":1024,
-    "elapsed_time":1002,
-    "detected_entity":[
-        {"type":"pii", "sub_type":"address","start":20,"end":40,"entity_hash":"9u09uj9jilksnadkla"}
-    ]
+  "input_hash": "9fc40c9c0dfcae81d89d8f23f56ca240d8f284920887d087822aa623f5608bdf",
+  "bytes_processed": 1024,
+  "elapsed_time_ms": 17,
+  "detected_entities": [
+    {
+      "type": "pii",
+      "sub_type": "address",
+      "start": 20,
+      "end": 40,
+      "entity_hash": "c61a5cf20f65f4fcff145d3f6db9d51a9d72f0548e747609d863f31ef9212954"
+    }
+  ]
 }
 ```
+
+Offsets are zero-based, half-open byte ranges. `input_hash` and `entity_hash` are
+lowercase HMAC-SHA-256 digests.

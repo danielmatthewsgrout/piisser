@@ -1,28 +1,245 @@
 # PiiSSER
 
-PII, Sensitive, and Secret Entity Recognition platform: a Go API gateway with a
-private TensorFlow sidecar.
+PiiSSER (PII, Sensitive, and Secret Entity Recognition) accepts bounded ASCII text and
+returns byte ranges for personal information and secrets. It never returns matched values.
 
-## Local commands
+Each deployment runs two containers: a Go API gateway on port 8080 and a private
+TensorFlow sidecar bound to loopback (`127.0.0.1:8091`). Regex rules and a
+fine-tuned BERT Small model detect seven subtypes: `person`, `address`, `email`,
+`phone`, `ip_address`, `payment_card`, and `api_secret`.
 
-```text
-make format
-make format-check
-make lint
-make test
-make test-go
-make test-ml
-make model
-make model-check
-make images
-make compose-up
-make compose-down
-make helm-check
-make e2e
-make verify
+## Data handling
+
+PiiSSER does not intentionally persist, cache, log, return, or reuse request content.
+Request data stays in memory only for the duration of processing. Neither service writes
+request bodies to disk, environment variables, or command arguments.
+
+**Physical-memory erasure limitation:** The gateway overwrites mutable request buffers
+when practical, but Python strings, TensorFlow tensors, allocator copies, garbage
+collectors, the kernel, and the host can retain memory after a request ends. PiiSSER
+cannot promise immediate physical erasure of every byte. Operators who require that
+threat model must also disable node swap and crash capture and control host-level memory
+inspection. See [docs/superpowers/specs/2026-08-02-piisser-platform-design.md](docs/superpowers/specs/2026-08-02-piisser-platform-design.md)
+for the full data-handling boundary.
+
+## Prerequisites
+
+- Go 1.26.5
+- Python 3.13 and [uv](https://docs.astral.sh/uv/)
+- Docker with Compose
+- Helm 4 (for chart checks and cluster installs)
+
+## Setup
+
+```bash
+cd ml && uv sync
+cd ../api && go mod download
 ```
 
-`make verify` runs format checks, lint, unit tests, model artifact checks, image
-builds, Helm checks, and end-to-end tests in that order.
+## Model training and metrics
 
-Operator docs, Compose, and Helm packaging land with the deployment tasks.
+Train a candidate model into `ml/artifacts.next` (the checked-in `ml/artifacts`
+directory is not overwritten):
+
+```bash
+make model
+```
+
+This runs `uv run piisser-train --output artifacts.next --seed 20260802`. Training
+uses deterministic synthetic data only; example text is generated in memory and never
+written to disk.
+
+Validate the checked-in release artifact:
+
+```bash
+make model-check
+```
+
+The release gate (enforced by `piisser_ml.metrics.gate_metrics`) requires on the held-out
+synthetic test set:
+
+| Metric | Minimum |
+| --- | --- |
+| Macro precision | 0.90 |
+| Macro recall | 0.85 |
+| Macro F1 | 0.88 |
+| Per-entity precision (`person`, `address`) | 0.80 |
+| Per-entity recall (`person`, `address`) | 0.80 |
+
+Metrics use exact span and subtype matches. These numbers show the pipeline can learn
+its synthetic task; they do not measure performance on real names and addresses. See
+[ml/artifacts/model-card.md](ml/artifacts/model-card.md) for the checked-in model's
+training settings, evaluation results, and known limitations.
+
+## Docker Compose
+
+Start the local stack (builds images, exposes only port 8080):
+
+```bash
+make compose-up
+```
+
+Wait for readiness:
+
+```bash
+curl -sf http://127.0.0.1:8080/health/ready
+```
+
+Submit a request (exactly one multipart part named `input`):
+
+```bash
+printf 'Contact ada@example.com for details.' |
+  curl --silent --show-error --fail-with-body \
+    --form 'input=<-' \
+    http://127.0.0.1:8080/api/v1/find/ascii
+```
+
+Stop the stack:
+
+```bash
+make compose-down
+```
+
+Compose mounts `deploy/docker/dev-hmac-key.b64` at
+`/run/secrets/piisser/hmac-key.b64`. **This development key is public test material
+checked into the repository. Never use it outside local development.**
+
+## HMAC key
+
+Production requires a base64-encoded key of at least 32 random bytes:
+
+```bash
+openssl rand -base64 32 > hmac-key.b64
+```
+
+Mount the file at `/run/secrets/piisser/hmac-key.b64` and set `PIISSER_HMAC_KEY_FILE`
+to that path. Rotating the key changes subsequent `input_hash` and `entity_hash` values.
+
+## API
+
+| Item | Value |
+| --- | --- |
+| Endpoint | `POST /api/v1/find/ascii` |
+| Request | `multipart/form-data` with exactly one part named `input` |
+| Part content types | `text/plain`, `application/octet-stream`, or omitted |
+| Max input size | 1 MiB (1,048,576 bytes) default |
+| Multipart overhead | 64 KiB (65,536 bytes) added to body limit |
+| Accepted bytes | Tab, line feed, carriage return, and `0x20`–`0x7e` |
+| Offsets | Zero-based, half-open byte ranges (`start` inclusive, `end` exclusive) |
+| Entity order | Sorted by `start`, then `end`, then `sub_type` |
+| Digests | Lowercase 64-character HMAC-SHA-256 hex (`input_hash`, `entity_hash`) |
+
+Swagger UI: `/api/v1/docs`. OpenAPI document: `/api/v1/openapi.json`.
+
+### Errors
+
+All errors use `application/problem+json` and never quote submitted content.
+
+| Status | Condition |
+| --- | --- |
+| `400` | Empty input, missing part, extra part, or malformed multipart body |
+| `413` | Input or complete multipart body exceeds configured limits |
+| `415` | Unsupported request or part content type |
+| `422` | Input contains a byte outside the accepted ASCII set |
+| `429` | Rate limit or concurrency limit reached |
+| `502` | Sidecar returns an invalid response |
+| `503` | Inference unavailable |
+| `504` | Inference exceeds its deadline |
+
+## Kubernetes and OpenShift
+
+Create a Secret with the HMAC key before installing the chart. The chart does not
+generate key material.
+
+```bash
+kubectl create secret generic piisser-hmac \
+  --from-file=hmac-key.b64=./hmac-key.b64
+```
+
+Install (set image repositories to your registry as needed):
+
+```bash
+helm install piisser deploy/helm/piisser \
+  --set hmac.existingSecret=piisser-hmac \
+  --set api.image.repository=<registry>/piisser-api \
+  --set api.image.tag=0.1.0 \
+  --set ml.image.repository=<registry>/piisser-ml \
+  --set ml.image.tag=0.1.0
+```
+
+Optional Ingress:
+
+```bash
+helm upgrade piisser deploy/helm/piisser \
+  --reuse-values \
+  --set ingress.enabled=true \
+  --set ingress.hosts[0].host=piisser.example.com
+```
+
+OpenShift Route (edge TLS, insecure traffic redirected):
+
+```bash
+helm upgrade piisser deploy/helm/piisser \
+  --reuse-values \
+  --set route.enabled=true \
+  --set route.host=piisser.apps.example.com
+```
+
+The pod runs both containers with read-only root filesystems. Only port 8080 is
+exposed through the Service, Ingress, or Route. The ML sidecar binds to loopback only.
+
+## Configuration
+
+### API gateway (`PIISSER_*`)
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PIISSER_LISTEN_ADDRESS` | `:8080` | HTTP listen address |
+| `PIISSER_INFERENCE_URL` | `http://127.0.0.1:8091` | Loopback sidecar URL (must be `http` on loopback) |
+| `PIISSER_PATTERNS_FILE` | embedded default | Path to regex rules JSON (optional) |
+| `PIISSER_HMAC_KEY_FILE` | *(required)* | Path to base64 HMAC key file |
+| `PIISSER_MAX_INPUT_BYTES` | `1048576` | Maximum input size in bytes |
+| `PIISSER_MULTIPART_OVERHEAD_BYTES` | `65536` | Extra bytes allowed for multipart framing |
+| `PIISSER_INFERENCE_TIMEOUT` | `5s` | Sidecar call deadline |
+| `PIISSER_REQUESTS_PER_MINUTE` | `60` | Per-source rate limit |
+| `PIISSER_RATE_BURST` | `10` | Rate-limit burst size |
+| `PIISSER_RATE_MAX_ENTRIES` | `10000` | Rate-limiter capacity |
+| `PIISSER_RATE_ENTRY_TTL` | `10m` | Inactivity expiry for rate-limit entries |
+| `PIISSER_MAX_CONCURRENT` | `32` | Maximum in-flight requests per replica |
+| `PIISSER_TRUSTED_PROXY_CIDRS` | *(empty)* | Comma-separated CIDRs; forwarding headers honored only from these peers |
+
+Helm values under `api.*` in `deploy/helm/piisser/values.yaml` map to these variables.
+
+### ML sidecar (`PIISSER_*`)
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PIISSER_ML_HOST` | `127.0.0.1` | Bind address (must be loopback) |
+| `PIISSER_ML_PORT` | `8091` | Inference port (not exposed externally) |
+| `PIISSER_MAX_INPUT_BYTES` | `1048576` | Maximum inference body size |
+| `PIISSER_MODEL_CONFIDENCE` | `0.80` | Minimum model confidence for a span |
+| `PIISSER_MODEL_DIR` | `artifacts` | Model artifact directory (`/opt/piisser/artifacts` in the image) |
+
+Helm values under `ml.*` in `deploy/helm/piisser/values.yaml` map to these variables.
+
+## Tests and verification
+
+```text
+make format          # format Go and Python sources
+make format-check    # verify formatting
+make lint            # go vet and Ruff
+make test            # Go race tests and pytest
+make test-go
+make test-ml
+make model           # train candidate model
+make model-check     # validate checked-in artifacts
+make images          # build Docker images
+make compose-up      # start local stack
+make compose-down    # stop local stack
+make helm-check      # Helm lint and chart contract test
+make e2e             # end-to-end security and API smoke test
+make verify          # all of the above checks in order
+```
+
+`make verify` runs format checks, lint, unit tests, artifact checks, image builds, Helm
+checks, and end-to-end tests. Run it from a clean checkout after installing prerequisites.
