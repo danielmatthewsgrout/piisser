@@ -1,0 +1,40 @@
+services:
+  ml:
+    image: piisser-ml:local
+    build:
+      context: .
+      dockerfile: deploy/docker/ml.Dockerfile
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    ulimits:
+      core: 0
+    ports:
+      - "8080:8080"
+    environment:
+      PIISSER_ML_HOST: "127.0.0.1"
+
+  api:
+    image: piisser-api:local
+    build:
+      context: .
+      dockerfile: deploy/docker/api.Dockerfile
+    network_mode: "service:ml"
+    depends_on:
+      - ml
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    ulimits:
+      core: 0
+    environment:
+      PIISSER_INFERENCE_URL: "http://127.0.0.1:8091"
+      PIISSER_HMAC_KEY_FILE: "/run/secrets/piisser/hmac-key.b64"
+    volumes:
+      - ./deploy/docker/dev-hmac-key.b64:/run/secrets/piisser/hmac-key.b64:ro
