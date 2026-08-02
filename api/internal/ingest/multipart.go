@@ -48,15 +48,15 @@ func ReadASCII(w http.ResponseWriter, r *http.Request, maxInput, overhead int64)
 			if found {
 				return ErrMalformed
 			}
-			if err := validatePartMediaType(part); err != nil {
-				return err
-			}
 			data, err := io.ReadAll(io.LimitReader(part, maxInput+1))
 			if err != nil {
 				return mapReadError(err)
 			}
 			if int64(len(data)) > maxInput {
 				return ErrTooLarge
+			}
+			if err := validatePartMediaType(part); err != nil {
+				return err
 			}
 			input = data
 			found = true

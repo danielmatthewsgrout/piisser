@@ -332,6 +332,51 @@ func TestReadASCIIRejectsUnsupportedPartMediaType(t *testing.T) {
 	}
 }
 
+func TestReadASCIIPrefersTooLargeOverBadPartMediaType(t *testing.T) {
+	tmp := useEmptyTMPDIR(t)
+	payload := bytes.Repeat([]byte{'C'}, int(defaultMaxInput)+1)
+	body, contentType := multipartBody(t, func(w *multipart.Writer) {
+		part, err := w.CreatePart(map[string][]string{
+			"Content-Disposition": {`form-data; name="input"`},
+			"Content-Type":        {"application/json"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+	})
+	_, err := readRequest(t, body, contentType, defaultMaxInput, defaultOverhead)
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("got %v, want ErrTooLarge", err)
+	}
+	assertDirEmpty(t, tmp)
+}
+
+func TestReadASCIIRejectsDuplicateInputPart(t *testing.T) {
+	body, contentType := multipartBody(t, func(w *multipart.Writer) {
+		first, err := w.CreateFormField("input")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(first, "one"); err != nil {
+			t.Fatal(err)
+		}
+		second, err := w.CreateFormField("input")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(second, "two"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	_, err := readRequest(t, body, contentType, defaultMaxInput, defaultOverhead)
+	if !errors.Is(err, ErrMalformed) {
+		t.Fatalf("got %v, want ErrMalformed", err)
+	}
+}
+
 func TestIsASCII(t *testing.T) {
 	if !IsASCII([]byte("ok\t\n\r ~")) {
 		t.Fatal("expected accepted ASCII")
