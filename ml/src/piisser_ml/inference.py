@@ -11,7 +11,7 @@ from piisser_ml.bio import TAGS, decode_bio
 from piisser_ml.domain import DetectedSpan
 from piisser_ml.windows import Window, make_windows, merge_probabilities
 
-_MAX_INPUT_BYTES = 1_048_576
+_DEFAULT_MAX_INPUT_BYTES = 1_048_576
 _WINDOW_SIZE = 512
 _WINDOW_OVERLAP = 128
 _BATCH_SIZE = 128
@@ -20,7 +20,12 @@ _SUPPORTED_SUBTYPES = frozenset(("person", "address"))
 
 
 class InferenceEngine:
-    def __init__(self, artifact: LoadedArtifact, threshold: float) -> None:
+    def __init__(
+        self,
+        artifact: LoadedArtifact,
+        threshold: float,
+        max_input_bytes: int = _DEFAULT_MAX_INPUT_BYTES,
+    ) -> None:
         if isinstance(threshold, bool):
             raise TypeError("confidence threshold must be a number")
         try:
@@ -33,15 +38,25 @@ class InferenceEngine:
             or normalized_threshold > 1.0
         ):
             raise ValueError("confidence threshold must be between 0 and 1")
+        if type(max_input_bytes) is not int:
+            raise TypeError("max input bytes must be an integer")
+        if max_input_bytes <= 0:
+            raise ValueError("max input bytes must be positive")
 
         self._artifact = artifact
         self._threshold = normalized_threshold
+        self._max_input_bytes = max_input_bytes
 
     def detect(self, text: bytes) -> tuple[DetectedSpan, ...]:
         if not isinstance(text, bytes):
             raise TypeError("inference input must be bytes")
-        if len(text) > _MAX_INPUT_BYTES:
-            raise ValueError("inference input exceeds 1 MiB")
+        if len(text) > self._max_input_bytes:
+            limit = (
+                "1 MiB"
+                if self._max_input_bytes == _DEFAULT_MAX_INPUT_BYTES
+                else f"{self._max_input_bytes} byte"
+            )
+            raise ValueError(f"inference input exceeds {limit} input limit")
 
         text_copy = bytearray(text)
         try:

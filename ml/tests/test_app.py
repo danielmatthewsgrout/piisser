@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import resource
+import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,7 @@ from starlette.types import Message, Scope
 import piisser_ml.app as app_module
 from piisser_ml.app import create_app, disable_core_dumps
 from piisser_ml.domain import DetectedSpan
+from piisser_ml.inference import InferenceEngine
 from piisser_ml.settings import Settings
 
 
@@ -54,22 +57,158 @@ def request_for(
     headers: Mapping[str, str] | None = None,
     max_input_bytes: int = 1_048_576,
 ) -> httpx.Response:
-    async def send() -> httpx.Response:
-        transport = httpx.ASGITransport(
-            app=create_app(engine, make_settings(max_input_bytes))
+    app = create_app(engine, make_settings(max_input_bytes))
+    return asyncio.run(request_app(app, method, path, content=content, headers=headers))
+
+
+async def request_app(
+    app: Starlette,
+    method: str,
+    path: str,
+    *,
+    content: bytes | None = None,
+    headers: Mapping[str, str] | None = None,
+) -> httpx.Response:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+    ) as client:
+        return await client.request(
+            method,
+            path,
+            content=content,
+            headers=headers,
         )
+
+
+def test_main_uses_configured_limit_for_service_and_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configured_limit = 1_048_577
+    settings = make_settings(max_input_bytes=configured_limit)
+    response: httpx.Response | None = None
+
+    class BoundaryEngine:
+        def __init__(
+            self,
+            _: object,
+            __: float,
+            max_input_bytes: int = 1_048_576,
+        ) -> None:
+            self.max_input_bytes = max_input_bytes
+
+        def detect(self, text: bytes) -> tuple[DetectedSpan, ...]:
+            if len(text) > self.max_input_bytes:
+                raise ValueError("input exceeds engine limit")
+            return ()
+
+    def from_env(
+        _: type[Settings],
+        __: Mapping[str, str],
+    ) -> Settings:
+        return settings
+
+    def run(app: Starlette, **_: Any) -> None:
+        nonlocal response
+        response = asyncio.run(
+            request_app(
+                app,
+                "POST",
+                "/infer",
+                content=b"x" * configured_limit,
+                headers={"content-type": "application/octet-stream"},
+            )
+        )
+
+    monkeypatch.setattr(app_module, "disable_core_dumps", lambda: None)
+    monkeypatch.setattr(app_module.Settings, "from_env", classmethod(from_env))
+    monkeypatch.setattr(app_module, "load_artifact", lambda _: object())
+    monkeypatch.setattr(app_module, "InferenceEngine", BoundaryEngine)
+    monkeypatch.setattr(app_module.uvicorn, "run", run)
+
+    app_module.main()
+
+    assert response is not None
+    assert response.status_code == 200
+
+
+def test_engine_rejects_input_above_custom_limit() -> None:
+    engine = InferenceEngine(
+        object(),
+        0.80,
+        max_input_bytes=3,
+    )
+
+    with pytest.raises(ValueError, match="input limit"):
+        engine.detect(b"xxxx")
+
+
+@pytest.mark.parametrize("max_input_bytes", (0, -1))
+def test_engine_rejects_non_positive_input_limit(max_input_bytes: int) -> None:
+    with pytest.raises(ValueError, match="positive"):
+        InferenceEngine(
+            object(),
+            0.80,
+            max_input_bytes=max_input_bytes,
+        )
+
+
+@pytest.mark.parametrize("max_input_bytes", (True, 1.5, "1024"))
+def test_engine_rejects_non_integer_input_limit(max_input_bytes: object) -> None:
+    with pytest.raises(TypeError, match="integer"):
+        InferenceEngine(
+            object(),
+            0.80,
+            max_input_bytes=max_input_bytes,
+        )
+
+
+def test_health_remains_responsive_during_blocking_inference() -> None:
+    class BlockingEngine:
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def detect(self, _: bytes) -> tuple[DetectedSpan, ...]:
+            self.started.set()
+            self.release.wait(3.0)
+            return ()
+
+    async def send() -> httpx.Response:
+        engine = BlockingEngine()
+        app = create_app(engine, make_settings())
+        transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
             transport=transport,
             base_url="http://testserver",
         ) as client:
-            return await client.request(
-                method,
-                path,
-                content=content,
-                headers=headers,
+            release_timer = threading.Timer(2.0, engine.release.set)
+            started_at = time.monotonic()
+            release_timer.start()
+            infer_task = asyncio.create_task(
+                client.post(
+                    "/infer",
+                    content=b"Ada",
+                    headers={"content-type": "application/octet-stream"},
+                )
             )
+            try:
+                while not engine.started.is_set():
+                    await asyncio.sleep(0)
+                response = await client.get("/health/live")
+                elapsed = time.monotonic() - started_at
 
-    return asyncio.run(send())
+                assert response.status_code == 200
+                assert elapsed < 1.0
+                assert not infer_task.done()
+            finally:
+                release_timer.cancel()
+                engine.release.set()
+                await infer_task
+            return response
+
+    asyncio.run(send())
 
 
 def test_disable_core_dumps_sets_both_limits_to_zero() -> None:
@@ -215,6 +354,22 @@ def test_infer_rejects_unsupported_ascii_without_echoing_input() -> None:
     assert "PRIVATE" not in response.text
 
 
+def test_infer_accepts_complete_supported_ascii_set() -> None:
+    content = b"\t\n\r" + bytes(range(0x20, 0x7F))
+    engine = StubEngine()
+
+    response = request_for(
+        engine,
+        "POST",
+        "/infer",
+        content=content,
+        headers={"content-type": "application/octet-stream"},
+    )
+
+    assert response.status_code == 200
+    assert engine.inputs == [content]
+
+
 def test_infer_returns_generic_error_without_echoing_input() -> None:
     marker = b"PRIVATE"
     engine = StubEngine(failure=RuntimeError("PRIVATE model failure"))
@@ -259,23 +414,39 @@ def test_infer_returns_metadata_only() -> None:
 
 
 @pytest.mark.parametrize(
-    ("engine", "expected_status"),
+    ("engine", "content", "max_input_bytes", "expected_status"),
     (
-        (StubEngine(), 200),
-        (StubEngine(failure=RuntimeError("failed")), 500),
+        (StubEngine(), b"PRIVATE", 1_048_576, 200),
+        (StubEngine(), b"", 1_048_576, 400),
+        (StubEngine(), b"PRIVATE", 3, 413),
+        (StubEngine(), b"\xff", 1_048_576, 422),
+        (
+            StubEngine(failure=RuntimeError("failed")),
+            b"PRIVATE",
+            1_048_576,
+            500,
+        ),
     ),
 )
-def test_infer_clears_request_bytearray(
+def test_infer_clears_request_bytearray_on_every_exit_path(
     monkeypatch: pytest.MonkeyPatch,
     engine: StubEngine,
+    content: bytes,
+    max_input_bytes: int,
     expected_status: int,
 ) -> None:
     buffers: list[bytearray] = []
+    cleared: list[bytearray] = []
 
     class TrackingBytearray(bytearray):
         def __init__(self, source: bytes = b"") -> None:
             super().__init__(source)
             buffers.append(self)
+
+        def __setitem__(self, key: object, value: object) -> None:
+            if key == slice(None, None, None):
+                cleared.append(self)
+            super().__setitem__(key, value)
 
     monkeypatch.setattr(
         app_module,
@@ -288,12 +459,14 @@ def test_infer_clears_request_bytearray(
         engine,
         "POST",
         "/infer",
-        content=b"PRIVATE",
+        content=content,
         headers={"content-type": "application/octet-stream"},
+        max_input_bytes=max_input_bytes,
     )
 
     assert response.status_code == expected_status
     assert len(buffers) == 1
+    assert cleared == buffers
     assert buffers[0] == bytes(len(buffers[0]))
 
 
@@ -327,9 +500,14 @@ def test_main_loads_artifact_before_serving_on_validated_host(
         events.append("artifact")
         return artifact
 
-    def build_engine(loaded: object, threshold: float) -> StubEngine:
+    def build_engine(
+        loaded: object,
+        threshold: float,
+        max_input_bytes: int,
+    ) -> StubEngine:
         assert loaded is artifact
         assert threshold == 0.91
+        assert max_input_bytes == 321
         events.append("engine")
         return engine
 

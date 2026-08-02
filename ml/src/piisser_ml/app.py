@@ -5,6 +5,7 @@ from pathlib import Path
 
 import uvicorn
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -60,7 +61,7 @@ def create_app(engine: InferenceEngine, settings: Settings) -> Starlette:
                 )
 
             try:
-                spans = engine.detect(bytes(content))
+                spans = await run_in_threadpool(engine.detect, bytes(content))
             except Exception:  # noqa: BLE001
                 return JSONResponse(
                     {"error": "inference failed"},
@@ -96,7 +97,11 @@ def main() -> None:
     disable_core_dumps()
     settings = Settings.from_env(os.environ)
     artifact = load_artifact(Path(settings.artifact_dir))
-    engine = InferenceEngine(artifact, settings.confidence_threshold)
+    engine = InferenceEngine(
+        artifact,
+        settings.confidence_threshold,
+        settings.max_input_bytes,
+    )
     uvicorn.run(
         create_app(engine, settings),
         host=settings.host,
