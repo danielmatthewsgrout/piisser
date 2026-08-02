@@ -1,6 +1,3 @@
-# If you prefer the allow list template instead of the deny list, see community template:
-# https://github.com/github/gitignore/blob/main/community/Golang/Go.AllowList.gitignore
-#
 # Binaries for programs and plugins
 *.exe
 *.exe~
@@ -16,20 +13,39 @@
 coverage.*
 *.coverprofile
 profile.cov
+.coverage
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+__pycache__/
+*.py[cod]
 
-# Dependency directories (remove the comment below to include it)
-# vendor/
+# Python environments
+.venv/
+venv/
+.env
+.env.*
 
 # Go workspace file
 go.work
 go.work.sum
 
-# env file
-.env
+# Local candidate model directories
+ml/artifacts.next/
+ml/artifacts.*/
+
+# Local Helm render output
+deploy/helm/render/
+*.rendered.yaml
 
 # Editor/IDE
-# .idea/
-# .vscode/
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
 
+# Agent / worktree scaffolding
 .worktrees/
 .superpowers/
