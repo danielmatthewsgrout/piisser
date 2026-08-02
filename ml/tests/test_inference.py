@@ -1,0 +1,368 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import numpy as np
+import pytest
+
+import piisser_ml.inference as inference_module
+from piisser_ml.artifacts import VOCABULARY_SHA256, LoadedArtifact
+from piisser_ml.bio import TAG_TO_ID, TAGS
+from piisser_ml.domain import ArtifactManifest, DetectedSpan, LabeledSpan
+from piisser_ml.inference import InferenceEngine
+from piisser_ml.windows import make_windows
+
+Responder = Callable[[np.ndarray], object]
+
+
+class FakeSignature:
+    def __init__(
+        self,
+        prepared: tuple[np.ndarray, ...] | None = None,
+        responder: Responder | None = None,
+    ) -> None:
+        self.prepared = prepared
+        self.responder = responder
+        self.cursor = 0
+        self.inputs: list[np.ndarray] = []
+        self.snapshots: list[np.ndarray] = []
+
+    def __call__(self, *, characters: np.ndarray) -> object:
+        self.inputs.append(characters)
+        self.snapshots.append(characters.copy())
+        if self.responder is not None:
+            return self.responder(characters)
+        if self.prepared is None:
+            tag_ids = np.zeros((characters.shape[0], 512), dtype=np.int32)
+            return {"logits": _strong_logits(tag_ids)}
+
+        end = self.cursor + characters.shape[0]
+        logits = np.stack(self.prepared[self.cursor : end])
+        self.cursor = end
+        return {"logits": logits}
+
+
+def _manifest() -> ArtifactManifest:
+    return ArtifactManifest(
+        schema_version=1,
+        window_size=512,
+        overlap=128,
+        vocabulary_sha256=VOCABULARY_SHA256,
+        tags=TAGS,
+        training_seed=20260802,
+    )
+
+
+def _artifact(signature: FakeSignature) -> LoadedArtifact:
+    return LoadedArtifact(manifest=_manifest(), signature=signature)
+
+
+def _strong_logits(tag_ids: np.ndarray) -> np.ndarray:
+    logits = np.full((*tag_ids.shape, len(TAGS)), -100.0, dtype=np.float32)
+    rows = np.indices(tag_ids.shape)
+    logits[*rows, tag_ids] = 100.0
+    return logits
+
+
+def _set_confidence(logits: np.ndarray, row: int, tag_id: int, value: float) -> None:
+    logits[row] = np.log((1.0 - value) / (len(TAGS) - 1))
+    logits[row, tag_id] = np.log(value)
+
+
+def _prepared_logits(
+    text_length: int,
+    spans: tuple[LabeledSpan, ...],
+    entity_confidence: float = 1.0,
+) -> tuple[np.ndarray, ...]:
+    tag_ids = np.zeros(text_length, dtype=np.int32)
+    for span in spans:
+        prefix = span.sub_type.upper()
+        tag_ids[span.start] = TAG_TO_ID[f"B-{prefix}"]
+        tag_ids[span.start + 1 : span.end] = TAG_TO_ID[f"I-{prefix}"]
+
+    prepared = []
+    for window in make_windows(text_length):
+        window_tags = np.zeros(512, dtype=np.int32)
+        length = window.end - window.start
+        window_tags[:length] = tag_ids[window.start : window.end]
+        logits = _strong_logits(window_tags)
+        if entity_confidence < 1.0:
+            for row in np.flatnonzero(window_tags[:length]):
+                _set_confidence(
+                    logits,
+                    int(row),
+                    int(window_tags[row]),
+                    entity_confidence,
+                )
+        prepared.append(logits)
+    return tuple(prepared)
+
+
+def test_detect_preserves_byte_offsets() -> None:
+    text = b"Meet Ada Lovelace today"
+    signature = FakeSignature(
+        _prepared_logits(len(text), (LabeledSpan("person", 5, 17),))
+    )
+    engine = InferenceEngine(_artifact(signature), 0.80)
+
+    assert engine.detect(text) == (DetectedSpan("person", 5, 17, 1.0),)
+
+
+def test_detect_handles_entity_crossing_window_boundary() -> None:
+    text = b"x" * 600
+    signature = FakeSignature(
+        _prepared_logits(len(text), (LabeledSpan("address", 500, 530),))
+    )
+    engine = InferenceEngine(_artifact(signature), 0.80)
+
+    assert engine.detect(text) == (DetectedSpan("address", 500, 530, 1.0),)
+
+
+def test_detect_averages_overlapping_window_probabilities() -> None:
+    text = b"x" * 600
+    prepared = list(
+        _prepared_logits(len(text), (LabeledSpan("person", 400, 401),))
+    )
+    _set_confidence(prepared[0], 400, TAG_TO_ID["B-PERSON"], 0.90)
+    _set_confidence(prepared[1], 16, TAG_TO_ID["B-PERSON"], 0.72)
+    engine = InferenceEngine(_artifact(FakeSignature(tuple(prepared))), 0.80)
+
+    detected = engine.detect(text)
+
+    assert len(detected) == 1
+    assert detected[0].sub_type == "person"
+    assert (detected[0].start, detected[0].end) == (400, 401)
+    assert detected[0].confidence == pytest.approx(0.81)
+
+
+def test_detect_returns_spans_in_deterministic_order() -> None:
+    text = b"Address then Person"
+    signature = FakeSignature(
+        _prepared_logits(
+            len(text),
+            (
+                LabeledSpan("person", 13, 19),
+                LabeledSpan("address", 0, 7),
+            ),
+        )
+    )
+    engine = InferenceEngine(_artifact(signature), 0.80)
+
+    assert engine.detect(text) == (
+        DetectedSpan("address", 0, 7, 1.0),
+        DetectedSpan("person", 13, 19, 1.0),
+    )
+
+
+def test_detect_filters_span_below_threshold() -> None:
+    text = b"Ada"
+    signature = FakeSignature(
+        _prepared_logits(
+            len(text),
+            (LabeledSpan("person", 0, 3),),
+            entity_confidence=0.79,
+        )
+    )
+    engine = InferenceEngine(_artifact(signature), 0.80)
+
+    assert engine.detect(text) == ()
+
+
+def test_detect_keeps_span_at_threshold() -> None:
+    text = b"Ada"
+    signature = FakeSignature(
+        _prepared_logits(
+            len(text),
+            (LabeledSpan("person", 0, 3),),
+            entity_confidence=0.80,
+        )
+    )
+    engine = InferenceEngine(_artifact(signature), 0.80)
+
+    detected = engine.detect(text)
+
+    assert len(detected) == 1
+    assert detected[0].confidence == pytest.approx(0.80)
+
+
+def test_detect_returns_empty_without_calling_model() -> None:
+    signature = FakeSignature()
+    engine = InferenceEngine(_artifact(signature), 0.80)
+
+    assert engine.detect(b"") == ()
+    assert signature.inputs == []
+
+
+def test_detect_encodes_bytes_and_clears_model_input() -> None:
+    signature = FakeSignature()
+    engine = InferenceEngine(_artifact(signature), 0.80)
+
+    assert engine.detect(b"\t A~") == ()
+    assert signature.snapshots[0].dtype == np.int32
+    assert signature.snapshots[0].shape == (1, 512)
+    assert signature.snapshots[0][0, :4].tolist() == [10, 33, 66, 127]
+    assert np.count_nonzero(signature.snapshots[0][0, 4:]) == 0
+    assert np.count_nonzero(signature.inputs[0]) == 0
+
+
+def test_detect_uses_batches_of_at_most_128_windows() -> None:
+    text = b"x" * (512 + 128 * 384)
+    signature = FakeSignature()
+    engine = InferenceEngine(_artifact(signature), 0.80)
+
+    assert engine.detect(text) == ()
+    assert [batch.shape for batch in signature.snapshots] == [
+        (128, 512),
+        (1, 512),
+    ]
+    assert all(np.count_nonzero(batch) == 0 for batch in signature.inputs)
+
+
+def test_detect_accepts_exact_supported_ascii_set() -> None:
+    text = b"\t\n\r" + bytes(range(0x20, 0x7F))
+    engine = InferenceEngine(_artifact(FakeSignature()), 0.80)
+
+    assert engine.detect(text) == ()
+
+
+@pytest.mark.parametrize(
+    "text",
+    (b"\x00", b"\x0b", b"\x0c", b"\x1f", b"\x7f", b"\x80", b"\xff"),
+)
+def test_detect_rejects_unsupported_ascii_bytes(text: bytes) -> None:
+    engine = InferenceEngine(_artifact(FakeSignature()), 0.80)
+
+    with pytest.raises(ValueError, match="ASCII"):
+        engine.detect(text)
+
+
+def test_detect_rejects_input_above_one_mibibyte() -> None:
+    engine = InferenceEngine(_artifact(FakeSignature()), 0.80)
+
+    with pytest.raises(ValueError, match="1 MiB"):
+        engine.detect(b"x" * (1_048_576 + 1))
+
+
+def test_detect_rejects_non_bytes_input() -> None:
+    engine = InferenceEngine(_artifact(FakeSignature()), 0.80)
+
+    with pytest.raises(TypeError, match="bytes"):
+        engine.detect("Ada")
+
+
+def test_detect_rejects_missing_model_logits() -> None:
+    signature = FakeSignature(responder=lambda _: {})
+    engine = InferenceEngine(_artifact(signature), 0.80)
+
+    with pytest.raises(ValueError, match="logits"):
+        engine.detect(b"Ada")
+
+
+def test_detect_rejects_model_output_with_wrong_shape() -> None:
+    def wrong_shape(characters: np.ndarray) -> object:
+        return {
+            "logits": np.zeros(
+                (characters.shape[0], 511, len(TAGS)),
+                dtype=np.float32,
+            )
+        }
+
+    engine = InferenceEngine(_artifact(FakeSignature(responder=wrong_shape)), 0.80)
+
+    with pytest.raises(ValueError, match="shape"):
+        engine.detect(b"Ada")
+
+
+def test_detect_rejects_unconvertible_model_logits() -> None:
+    class BrokenArray:
+        def __array__(
+            self,
+            dtype: np.dtype | None = None,
+            copy: bool | None = None,
+        ) -> np.ndarray:
+            raise TypeError("cannot convert")
+
+    signature = FakeSignature(responder=lambda _: {"logits": BrokenArray()})
+    engine = InferenceEngine(_artifact(signature), 0.80)
+
+    with pytest.raises(ValueError, match="malformed"):
+        engine.detect(b"Ada")
+
+
+@pytest.mark.parametrize("value", (float("nan"), float("inf"), float("-inf")))
+def test_detect_rejects_non_finite_model_output(value: float) -> None:
+    def non_finite(characters: np.ndarray) -> object:
+        logits = np.zeros(
+            (characters.shape[0], 512, len(TAGS)),
+            dtype=np.float32,
+        )
+        logits[0, 0, 0] = value
+        return {"logits": logits}
+
+    engine = InferenceEngine(_artifact(FakeSignature(responder=non_finite)), 0.80)
+
+    with pytest.raises(ValueError, match="finite"):
+        engine.detect(b"Ada")
+
+
+@pytest.mark.parametrize(
+    "span",
+    (
+        DetectedSpan("person", -1, 2, 0.90),
+        DetectedSpan("person", 0, 4, 0.90),
+        DetectedSpan("person", 1, 1, 0.90),
+        DetectedSpan("person", 0, 2, float("nan")),
+        DetectedSpan("person", 0, 2, 1.01),
+    ),
+)
+def test_detect_rejects_invalid_decoded_span(
+    monkeypatch: pytest.MonkeyPatch,
+    span: DetectedSpan,
+) -> None:
+    monkeypatch.setattr(
+        inference_module,
+        "decode_bio",
+        lambda *_: (span,),
+    )
+    engine = InferenceEngine(_artifact(FakeSignature()), 0.80)
+
+    with pytest.raises(ValueError, match="decoded span"):
+        engine.detect(b"Ada")
+
+
+def test_detect_clears_inputs_when_model_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    copies: list[bytearray] = []
+
+    class TrackingBytearray(bytearray):
+        def __init__(self, source: bytes) -> None:
+            super().__init__(source)
+            copies.append(self)
+
+    def fail(_: np.ndarray) -> object:
+        raise RuntimeError("model failed")
+
+    monkeypatch.setattr(
+        inference_module,
+        "bytearray",
+        TrackingBytearray,
+        raising=False,
+    )
+    signature = FakeSignature(responder=fail)
+    engine = InferenceEngine(_artifact(signature), 0.80)
+
+    with pytest.raises(RuntimeError, match="model failed"):
+        engine.detect(b"Ada")
+
+    assert np.count_nonzero(signature.inputs[0]) == 0
+    assert copies == [bytes(3)]
+
+
+@pytest.mark.parametrize(
+    "threshold",
+    (-0.01, 1.01, float("nan"), float("inf")),
+)
+def test_inference_engine_rejects_invalid_threshold(threshold: float) -> None:
+    with pytest.raises(ValueError, match="threshold"):
+        InferenceEngine(_artifact(FakeSignature()), threshold)
