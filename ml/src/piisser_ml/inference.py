@@ -363,7 +363,27 @@ class InferenceEngine:
         self._threshold = normalized_threshold
         self._max_input_bytes = max_input_bytes
 
+    def try_acquire(self) -> bool:
+        return _INFERENCE_SEMAPHORE.acquire(blocking=False)
+
+    def release(self) -> None:
+        _INFERENCE_SEMAPHORE.release()
+
     def detect(self, text: bytes) -> tuple[DetectedSpan, ...]:
+        if not isinstance(text, bytes):
+            raise TypeError("inference input must be bytes")
+        if not self.try_acquire():
+            del text
+            raise InferenceBusyError("inference is busy") from None
+        request = text
+        del text
+        try:
+            return self.detect_reserved(request)
+        finally:
+            request = b""
+            self.release()
+
+    def detect_reserved(self, text: bytes) -> tuple[DetectedSpan, ...]:
         if not isinstance(text, bytes):
             raise TypeError("inference input must be bytes")
         text_length = len(text)
@@ -376,10 +396,6 @@ class InferenceEngine:
             del text
             raise ValueError(f"inference input exceeds {limit} input limit")
 
-        if not _INFERENCE_SEMAPHORE.acquire(blocking=False):
-            del text
-            raise InferenceBusyError("inference is busy") from None
-
         text_copy: bytearray | None = None
         try:
             text_copy = bytearray(text)
@@ -388,7 +404,6 @@ class InferenceEngine:
         finally:
             if text_copy is not None:
                 text_copy[:] = bytes(text_length)
-            _INFERENCE_SEMAPHORE.release()
 
     def _detect_locked(
         self,

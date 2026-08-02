@@ -65,28 +65,39 @@ def create_app(engine: InferenceEngine, settings: Settings) -> Starlette:
                     status_code=422,
                 )
 
-            try:
-                spans = await run_in_threadpool(engine.detect, bytes(content))
-            except InputComplexityError:
-                return JSONResponse(
-                    {"error": "input too complex"},
-                    status_code=422,
-                )
-            except OutputComplexityError:
-                return JSONResponse(
-                    {"error": "output too complex"},
-                    status_code=422,
-                )
-            except InferenceBusyError:
+            if not engine.try_acquire():
                 return JSONResponse(
                     {"error": "inference busy"},
                     status_code=503,
                 )
-            except Exception:  # noqa: BLE001
-                return JSONResponse(
-                    {"error": "inference failed"},
-                    status_code=500,
-                )
+            try:
+                try:
+                    spans = await run_in_threadpool(
+                        engine.detect_reserved,
+                        bytes(content),
+                    )
+                except InputComplexityError:
+                    return JSONResponse(
+                        {"error": "input too complex"},
+                        status_code=422,
+                    )
+                except OutputComplexityError:
+                    return JSONResponse(
+                        {"error": "output too complex"},
+                        status_code=422,
+                    )
+                except InferenceBusyError:
+                    return JSONResponse(
+                        {"error": "inference busy"},
+                        status_code=503,
+                    )
+                except Exception:  # noqa: BLE001
+                    return JSONResponse(
+                        {"error": "inference failed"},
+                        status_code=500,
+                    )
+            finally:
+                engine.release()
 
             return JSONResponse(
                 {

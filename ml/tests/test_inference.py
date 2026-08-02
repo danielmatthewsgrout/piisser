@@ -562,6 +562,16 @@ def test_concurrent_inference_fails_fast_and_releases_after_success() -> None:
     assert engine.detect(b"Ada") == ()
 
 
+def test_reserved_detect_uses_existing_inference_slot() -> None:
+    engine = InferenceEngine(_artifact(FakeSignature()), 0.80)
+
+    assert engine.try_acquire() is True
+    try:
+        assert engine.detect_reserved(b"Ada") == ()
+    finally:
+        engine.release()
+
+
 def test_inference_slot_releases_after_failure() -> None:
     call_count = 0
 

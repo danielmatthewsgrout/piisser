@@ -487,25 +487,33 @@ class TokenPredictionDecoder:
         return tuple(self._detected)
 
     def _flush(self) -> None:
-        if self._current_sub_type is not None:
-            confidence = self._confidence_sum / self._tag_count
-            if confidence >= self._threshold:
-                if (
-                    self._max_entities is not None
-                    and len(self._detected) >= self._max_entities
-                ):
-                    raise OutputComplexityError("output complexity limit exceeded")
-                self._detected.append(
-                    DetectedSpan(
-                        self._current_sub_type,
-                        self._current_start,
-                        self._current_end,
-                        confidence,
-                    )
+        try:
+            if self._current_sub_type is not None:
+                confidence = self._confidence_sum / self._tag_count
+                threshold = np.float32(self._threshold)
+                previous = np.nextafter(
+                    threshold,
+                    np.float32(-np.inf),
                 )
-        self._current_sub_type = None
-        self._confidence_sum = 0.0
-        self._tag_count = 0
+                boundary = (float(threshold) + float(previous)) / 2.0
+                if confidence >= boundary:
+                    if (
+                        self._max_entities is not None
+                        and len(self._detected) >= self._max_entities
+                    ):
+                        raise OutputComplexityError("output complexity limit exceeded")
+                    self._detected.append(
+                        DetectedSpan(
+                            self._current_sub_type,
+                            self._current_start,
+                            self._current_end,
+                            confidence,
+                        )
+                    )
+        finally:
+            self._current_sub_type = None
+            self._confidence_sum = 0.0
+            self._tag_count = 0
 
 
 def decode_token_predictions(

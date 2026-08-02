@@ -332,7 +332,6 @@ def test_decoder_uses_arithmetic_mean_entity_confidence() -> None:
         ("B-PERSON", "I-PERSON"),
         (0.90, 0.70),
         ((0, 3), (4, 7)),
-        threshold=0.79,
     ) == (DetectedSpan("person", 0, 7, pytest.approx(0.80)),)
 
 
@@ -355,6 +354,25 @@ def test_decoder_rejects_nearest_float32_below_threshold() -> None:
     )
 
     assert decode_tags(("B-PERSON",), (nearest_below,), ((0, 3),)) == ()
+
+
+def test_decoder_clears_current_span_when_entity_limit_raises() -> None:
+    decoder = tokenization_module.TokenPredictionDecoder(
+        threshold=0.80,
+        max_entities=2,
+    )
+    probability = np.zeros(len(TAGS), dtype=np.float32)
+    probability[TAG_TO_ID["B-PERSON"]] = 1.0
+    decoder.consume(probability, 0, 1)
+    decoder.consume(probability, 2, 3)
+    decoder.consume(probability, 4, 5)
+
+    with pytest.raises(tokenization_module.OutputComplexityError):
+        decoder.finish()
+
+    assert decoder._current_sub_type is None
+    assert decoder._confidence_sum == 0.0
+    assert decoder._tag_count == 0
 
 
 def test_encode_examples_rejects_overlong_training_example(tokenizer) -> None:

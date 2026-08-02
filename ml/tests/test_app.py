@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 from starlette.applications import Starlette
@@ -30,12 +31,25 @@ class StubEngine:
         self.spans = spans
         self.failure = failure
         self.inputs: list[bytes] = []
+        self.reserved = False
+
+    def try_acquire(self) -> bool:
+        if self.reserved:
+            return False
+        self.reserved = True
+        return True
+
+    def release(self) -> None:
+        self.reserved = False
 
     def detect(self, text: bytes) -> tuple[DetectedSpan, ...]:
         self.inputs.append(text)
         if self.failure is not None:
             raise self.failure
         return self.spans
+
+    def detect_reserved(self, text: bytes) -> tuple[DetectedSpan, ...]:
+        return self.detect(text)
 
 
 def make_settings(max_input_bytes: int = 1_048_576) -> Settings:
@@ -103,6 +117,15 @@ def test_main_uses_configured_limit_for_service_and_engine(
                 raise ValueError("input exceeds engine limit")
             return ()
 
+        def try_acquire(self) -> bool:
+            return True
+
+        def release(self) -> None:
+            return None
+
+        def detect_reserved(self, text: bytes) -> tuple[DetectedSpan, ...]:
+            return self.detect(text)
+
     def from_env(
         _: type[Settings],
         __: Mapping[str, str],
@@ -168,12 +191,25 @@ def test_health_remains_responsive_during_blocking_inference() -> None:
     class BlockingEngine:
         def __init__(self) -> None:
             self.started = threading.Event()
-            self.release = threading.Event()
+            self.unblock = threading.Event()
+            self.reserved = False
+
+        def try_acquire(self) -> bool:
+            if self.reserved:
+                return False
+            self.reserved = True
+            return True
+
+        def release(self) -> None:
+            self.reserved = False
 
         def detect(self, _: bytes) -> tuple[DetectedSpan, ...]:
             self.started.set()
-            self.release.wait(3.0)
+            self.unblock.wait(3.0)
             return ()
+
+        def detect_reserved(self, text: bytes) -> tuple[DetectedSpan, ...]:
+            return self.detect(text)
 
     async def send() -> httpx.Response:
         engine = BlockingEngine()
@@ -183,7 +219,7 @@ def test_health_remains_responsive_during_blocking_inference() -> None:
             transport=transport,
             base_url="http://testserver",
         ) as client:
-            release_timer = threading.Timer(2.0, engine.release.set)
+            release_timer = threading.Timer(2.0, engine.unblock.set)
             started_at = time.monotonic()
             release_timer.start()
             infer_task = asyncio.create_task(
@@ -204,9 +240,78 @@ def test_health_remains_responsive_during_blocking_inference() -> None:
                 assert not infer_task.done()
             finally:
                 release_timer.cancel()
-                engine.release.set()
+                engine.unblock.set()
                 await infer_task
             return response
+
+    asyncio.run(send())
+
+
+def test_busy_response_precedes_saturated_thread_pool_release() -> None:
+    class PoolBlockingEngine:
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.unblock = threading.Event()
+            self.reserved = False
+
+        def try_acquire(self) -> bool:
+            if self.reserved:
+                return False
+            self.reserved = True
+            return True
+
+        def release(self) -> None:
+            self.reserved = False
+
+        def detect(self, _: bytes) -> tuple[DetectedSpan, ...]:
+            self.started.set()
+            self.unblock.wait(3.0)
+            return ()
+
+        def detect_reserved(self, text: bytes) -> tuple[DetectedSpan, ...]:
+            return self.detect(text)
+
+    async def send() -> None:
+        engine = PoolBlockingEngine()
+        app = create_app(engine, make_settings())
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        previous_tokens = limiter.total_tokens
+        limiter.total_tokens = 1
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+        ) as client:
+            first_task = asyncio.create_task(
+                client.post(
+                    "/infer",
+                    content=b"first",
+                    headers={"content-type": "application/octet-stream"},
+                )
+            )
+            while not engine.started.is_set():
+                await asyncio.sleep(0)
+            second_task = asyncio.create_task(
+                client.post(
+                    "/infer",
+                    content=b"second",
+                    headers={"content-type": "application/octet-stream"},
+                )
+            )
+            try:
+                second_response = await asyncio.wait_for(
+                    asyncio.shield(second_task),
+                    0.25,
+                )
+                assert second_response.status_code == 503
+                assert second_response.json() == {"error": "inference busy"}
+                assert not first_task.done()
+            finally:
+                engine.unblock.set()
+                await first_task
+                if not second_task.done():
+                    await second_task
+                limiter.total_tokens = previous_tokens
 
     asyncio.run(send())
 
@@ -531,6 +636,7 @@ def test_infer_clears_request_bytearray_on_every_exit_path(
     assert len(buffers) == 1
     assert cleared == buffers
     assert buffers[0] == bytes(len(buffers[0]))
+    assert engine.reserved is False
 
 
 def test_main_loads_artifact_before_serving_on_validated_host(
