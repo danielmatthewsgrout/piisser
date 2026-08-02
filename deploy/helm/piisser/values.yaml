@@ -1,0 +1,81 @@
+replicaCount: 1
+
+imagePullPolicy: IfNotPresent
+
+api:
+  image:
+    repository: piisser-api
+    tag: "0.1.0"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  maxInputBytes: 1048576
+  multipartOverheadBytes: 65536
+  inferenceTimeout: 5s
+  requestsPerMinute: 60
+  rateBurst: 10
+  rateMaxEntries: 10000
+  rateEntryTTL: 10m
+  maxConcurrent: 32
+  trustedProxyCIDRs: []
+  listenAddress: ":8080"
+  inferenceURL: "http://127.0.0.1:8091"
+
+ml:
+  image:
+    repository: piisser-ml
+    tag: "0.1.0"
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  host: "127.0.0.1"
+  port: 8091
+  maxInputBytes: 1048576
+  modelConfidence: 0.8
+
+hmac:
+  existingSecret: ""
+  key: hmac-key.b64
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+service:
+  type: ClusterIP
+  port: 8080
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: piisser.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+route:
+  enabled: false
+  annotations: {}
+  host: ""
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+
+networkPolicy:
+  enabled: true
+  ingressCIDRs: []
+
+nameOverride: ""
+fullnameOverride: ""

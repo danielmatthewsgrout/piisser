@@ -1,0 +1,137 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "piisser.fullname" . }}
+  labels:
+    {{- include "piisser.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "piisser.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "piisser.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "piisser.serviceAccountName" . }}
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: "{{ .Values.api.image.repository }}:{{ .Values.api.image.tag }}"
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: PIISSER_LISTEN_ADDRESS
+              value: {{ .Values.api.listenAddress | quote }}
+            - name: PIISSER_INFERENCE_URL
+              value: {{ .Values.api.inferenceURL | quote }}
+            - name: PIISSER_PATTERNS_FILE
+              value: /etc/piisser/patterns.json
+            - name: PIISSER_HMAC_KEY_FILE
+              value: /run/secrets/piisser/hmac-key.b64
+            - name: PIISSER_MAX_INPUT_BYTES
+              value: {{ .Values.api.maxInputBytes | quote }}
+            - name: PIISSER_MULTIPART_OVERHEAD_BYTES
+              value: {{ .Values.api.multipartOverheadBytes | quote }}
+            - name: PIISSER_INFERENCE_TIMEOUT
+              value: {{ .Values.api.inferenceTimeout | quote }}
+            - name: PIISSER_REQUESTS_PER_MINUTE
+              value: {{ .Values.api.requestsPerMinute | quote }}
+            - name: PIISSER_RATE_BURST
+              value: {{ .Values.api.rateBurst | quote }}
+            - name: PIISSER_RATE_MAX_ENTRIES
+              value: {{ .Values.api.rateMaxEntries | quote }}
+            - name: PIISSER_RATE_ENTRY_TTL
+              value: {{ .Values.api.rateEntryTTL | quote }}
+            - name: PIISSER_MAX_CONCURRENT
+              value: {{ .Values.api.maxConcurrent | quote }}
+            {{- if .Values.api.trustedProxyCIDRs }}
+            - name: PIISSER_TRUSTED_PROXY_CIDRS
+              value: {{ .Values.api.trustedProxyCIDRs | join "," | quote }}
+            {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.api.resources | nindent 12 }}
+          volumeMounts:
+            - name: patterns
+              mountPath: /etc/piisser/patterns.json
+              subPath: patterns.json
+              readOnly: true
+            - name: hmac
+              mountPath: /run/secrets/piisser/hmac-key.b64
+              subPath: {{ .Values.hmac.key | quote }}
+              readOnly: true
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: 8080
+            failureThreshold: 30
+            periodSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 8080
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 8080
+        - name: ml
+          image: "{{ .Values.ml.image.repository }}:{{ .Values.ml.image.tag }}"
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          env:
+            - name: PIISSER_ML_HOST
+              value: {{ .Values.ml.host | quote }}
+            - name: PIISSER_ML_PORT
+              value: {{ .Values.ml.port | quote }}
+            - name: PIISSER_MAX_INPUT_BYTES
+              value: {{ .Values.ml.maxInputBytes | quote }}
+            - name: PIISSER_MODEL_CONFIDENCE
+              value: {{ .Values.ml.modelConfidence | quote }}
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.ml.resources | nindent 12 }}
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: 8091
+            failureThreshold: 60
+            periodSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 8091
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 8091
+      volumes:
+        - name: patterns
+          configMap:
+            name: {{ include "piisser.fullname" . }}-patterns
+            items:
+              - key: patterns.json
+                path: patterns.json
+        - name: hmac
+          secret:
+            secretName: {{ required "hmac.existingSecret is required" .Values.hmac.existingSecret }}
+            items:
+              - key: {{ .Values.hmac.key | quote }}
+                path: {{ .Values.hmac.key | quote }}
