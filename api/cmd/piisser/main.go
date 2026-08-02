@@ -1,0 +1,138 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/danielmatthewsgrout/piisser/api/internal/config"
+	"github.com/danielmatthewsgrout/piisser/api/internal/detection"
+	"github.com/danielmatthewsgrout/piisser/api/internal/httpapi"
+	"github.com/danielmatthewsgrout/piisser/api/internal/inference"
+	"github.com/danielmatthewsgrout/piisser/api/internal/limits"
+	"github.com/danielmatthewsgrout/piisser/api/internal/patterns"
+	"github.com/danielmatthewsgrout/piisser/api/internal/security"
+	"golang.org/x/sys/unix"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Getenv, os.Stdout, os.Stderr, disableCoreDumps); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func disableCoreDumps() error {
+	return unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{})
+}
+
+func run(
+	ctx context.Context,
+	getenv func(string) string,
+	stdout, _ io.Writer,
+	disableCoreDumpsFn func() error,
+) error {
+	if err := disableCoreDumpsFn(); err != nil {
+		return fmt.Errorf("disable core dumps: %w", err)
+	}
+
+	settings, err := config.Load(getenv)
+	if err != nil {
+		return err
+	}
+	defer security.Clear(settings.HMACKey)
+
+	regexDetector, err := loadPatterns(settings.PatternsFile)
+	if err != nil {
+		return err
+	}
+
+	digester, err := security.NewDigester(settings.HMACKey)
+	if err != nil {
+		return err
+	}
+	defer digester.Close()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	client := inference.NewClient(settings.InferenceURL, &http.Client{}, 1<<20)
+	readyCtx, readyCancel := context.WithTimeout(ctx, time.Second)
+	err = client.Ready(readyCtx)
+	readyCancel()
+	if err != nil {
+		return fmt.Errorf("inference readiness: %w", err)
+	}
+
+	service := detection.NewService(regexDetector, client, digester)
+	resolver := limits.NewResolver(settings.TrustedProxies)
+	limiter := limits.NewSourceLimiter(
+		settings.RequestsPerMinute,
+		settings.RateBurst,
+		settings.RateMaxEntries,
+		settings.RateEntryTTL,
+		nil,
+	)
+	logger := slog.New(slog.NewTextHandler(stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	router := httpapi.NewRouter(httpapi.Dependencies{
+		Settings:  settings,
+		Detector:  service,
+		Readiness: client,
+		Limit:     limits.NewMiddleware(resolver, limiter, settings.MaxConcurrent),
+		Logger:    logger,
+	})
+
+	server := &http.Server{
+		Addr:              settings.ListenAddress,
+		Handler:           router,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		err := server.ListenAndServe()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdownCtx)
+		if err := <-errCh; err != nil {
+			return err
+		}
+		return ctx.Err()
+	case err := <-errCh:
+		return err
+	}
+}
+
+func loadPatterns(path string) (*patterns.Detector, error) {
+	if path == "" {
+		return patterns.LoadDefault()
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return patterns.Load(data)
+}
