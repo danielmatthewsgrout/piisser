@@ -1,36 +1,13 @@
-from itertools import pairwise
-
-import numpy as np
+from itertools import combinations, pairwise
+from string import ascii_uppercase
 
 from piisser_ml.bio import TAGS, encode_bio
 from piisser_ml.domain import Example, LabeledSpan
-from piisser_ml.synthetic import generate_examples, training_arrays
+from piisser_ml.synthetic import generate_examples
 
-EXPECTED_TEMPLATES = {
-    "train": {
-        "Please contact {person}.",
-        "Send the package to {address}.",
-        "{person} moved to {address}.",
-        "Attendee: {person}\nDelivery: {address}",
-    },
-    "validation": {
-        "The booking belongs to {person}.",
-        "Our destination is {address}.",
-        "Recipient {person}; location {address}.",
-    },
-    "test": {
-        "Record holder {person}.",
-        "Use this postal address: {address}.",
-        "{person} can be reached by post at {address}.",
-    },
-}
-
-HARD_NEGATIVES = {
-    "Main Street is closed.",
-    "The address field is empty.",
-    "Person count: 12.",
-    "Ada is a programming language.",
-}
+SPLITS = ("train", "validation", "test")
+BOUNDARY_CATEGORIES = {"period", "semicolon", "comma", "space", "newline", "eos"}
+UNIT_FORMS = {"Unit", "Suite", "Apartment", "Floor"}
 
 
 def entity_values(examples: tuple[Example, ...]) -> dict[str, set[str]]:
@@ -49,6 +26,22 @@ def template_signature(example: Example) -> str:
         cursor = span.end
     parts.append(example.text[cursor:])
     return "".join(parts)
+
+
+def boundary_category(example: Example, span: LabeledSpan) -> str:
+    if span.end == len(example.text):
+        return "eos"
+    return {
+        ".": "period",
+        ";": "semicolon",
+        ",": "comma",
+        " ": "space",
+        "\n": "newline",
+    }[example.text[span.end]]
+
+
+def normalized_tokens(text: str) -> tuple[str, ...]:
+    return tuple(token.strip(".,;:") for token in text.split())
 
 
 def test_generation_is_reproducible() -> None:
@@ -76,24 +69,69 @@ def test_splits_do_not_share_entity_values() -> None:
     assert generated["train"]["address"].isdisjoint(generated["test"]["address"])
 
 
-def test_splits_use_separate_positive_template_partitions() -> None:
+def test_split_context_signatures_are_varied_and_exact_disjoint() -> None:
     signatures = {}
-    for split in ("train", "validation", "test"):
-        examples = generate_examples(split, 200, 10)
+    for split in SPLITS:
+        examples = generate_examples(split, 1_200, 10)
         signatures[split] = {
             template_signature(example) for example in examples if example.spans
         }
-        assert signatures[split] == EXPECTED_TEMPLATES[split]
+        assert len(signatures[split]) >= 200
 
-    assert signatures["train"].isdisjoint(signatures["validation"])
-    assert signatures["train"].isdisjoint(signatures["test"])
-    assert signatures["validation"].isdisjoint(signatures["test"])
+    for left, right in combinations(SPLITS, 2):
+        assert signatures[left].isdisjoint(signatures[right])
+
+
+def test_person_pools_cover_initial_token_and_length_categories() -> None:
+    for split in SPLITS:
+        values = entity_values(generate_examples(split, 1_200, 12))["person"]
+        token_counts = {len(value.split()) for value in values}
+        lengths = {len(value) for value in values}
+
+        assert {value[0] for value in values} == set(ascii_uppercase)
+        assert {2, 3, 4} <= token_counts
+        assert max(lengths) - min(lengths) >= 8
+
+
+def test_address_pools_cover_digit_suffix_and_unit_categories() -> None:
+    for split in SPLITS:
+        values = entity_values(generate_examples(split, 1_200, 13))["address"]
+        tokens = [value.split() for value in values]
+
+        assert {parts[0][0] for parts in tokens} == set("123456789")
+        assert {len(parts[0]) for parts in tokens} == {1, 2, 3, 4}
+        assert len({parts[2] for parts in tokens}) >= 6
+        assert UNIT_FORMS <= {token for parts in tokens for token in parts}
+
+
+def test_every_split_covers_entity_orders_and_boundary_categories() -> None:
+    expected_orders = {
+        ("person",),
+        ("address",),
+        ("person", "address"),
+        ("address", "person"),
+    }
+    for split in SPLITS:
+        examples = generate_examples(split, 1_200, 14)
+        orders = {
+            tuple(span.sub_type for span in example.spans)
+            for example in examples
+            if example.spans
+        }
+        boundaries = {"person": set(), "address": set()}
+        for example in examples:
+            for span in example.spans:
+                boundaries[span.sub_type].add(boundary_category(example, span))
+
+        assert orders == expected_orders
+        assert boundaries["person"] == BOUNDARY_CATEGORIES
+        assert boundaries["address"] == BOUNDARY_CATEGORIES
 
 
 def test_splits_do_not_share_generated_text() -> None:
     generated_text = {
         split: {example.text for example in generate_examples(split, 200, 11)}
-        for split in ("train", "validation", "test")
+        for split in SPLITS
     }
     assert generated_text["train"].isdisjoint(generated_text["validation"])
     assert generated_text["train"].isdisjoint(generated_text["test"])
@@ -126,49 +164,27 @@ def test_generation_represents_every_bio_tag() -> None:
     assert represented == set(range(len(TAGS)))
 
 
-def test_hard_negatives_have_no_spans() -> None:
-    examples = generate_examples("train", 200, 7)
-    negatives = {example.text for example in examples if not example.spans}
-    assert HARD_NEGATIVES <= negatives
+def test_hard_negatives_are_varied_shape_matched_and_exact_disjoint() -> None:
+    generated = {}
+    for split in SPLITS:
+        negatives = {
+            example.text
+            for example in generate_examples(split, 1_200, 7)
+            if not example.spans
+        }
+        tokenized = [normalized_tokens(text) for text in negatives]
+        assert len(negatives) >= 24
+        assert any(
+            left.istitle() and left.isalpha() and right.istitle() and right.isalpha()
+            for tokens in tokenized
+            for left, right in pairwise(tokens)
+        )
+        assert any(
+            left.isdigit() and right.istitle() and right.isalpha()
+            for tokens in tokenized
+            for left, right in pairwise(tokens)
+        )
+        generated[split] = negatives
 
-
-def test_training_arrays_encode_and_pad_examples() -> None:
-    examples = (
-        Example(
-            "Ada at 12 Main.",
-            (
-                LabeledSpan("person", 0, 3),
-                LabeledSpan("address", 7, 14),
-            ),
-        ),
-        Example("No details.", ()),
-    )
-
-    characters, labels, sample_weights = training_arrays(examples)
-
-    assert characters.shape == labels.shape == sample_weights.shape == (2, 512)
-    assert characters.dtype == labels.dtype == np.int32
-    assert sample_weights.dtype == np.float32
-
-    first_length = len(examples[0].text)
-    np.testing.assert_array_equal(
-        characters[0, :first_length],
-        np.array(
-            [ord(character) + 1 for character in examples[0].text], dtype=np.int32
-        ),
-    )
-    np.testing.assert_array_equal(
-        labels[0, :first_length],
-        encode_bio(examples[0].text, examples[0].spans),
-    )
-    np.testing.assert_array_equal(sample_weights[0, :first_length], 1.0)
-    np.testing.assert_array_equal(characters[0, first_length:], 0)
-    np.testing.assert_array_equal(labels[0, first_length:], 0)
-    np.testing.assert_array_equal(sample_weights[0, first_length:], 0.0)
-
-
-def test_training_arrays_support_empty_input() -> None:
-    characters, labels, sample_weights = training_arrays(())
-    assert characters.shape == labels.shape == sample_weights.shape == (0, 512)
-    assert characters.dtype == labels.dtype == np.int32
-    assert sample_weights.dtype == np.float32
+    for left, right in combinations(SPLITS, 2):
+        assert generated[left].isdisjoint(generated[right])

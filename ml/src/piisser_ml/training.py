@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import tensorflow as tf
+from keras_hub.models import BertTokenizer
 from tensorflow import keras
 
 from piisser_ml.artifacts import (
@@ -18,11 +19,18 @@ from piisser_ml.artifacts import (
     load_artifact,
     load_metrics,
 )
-from piisser_ml.bio import TAGS, decode_bio
+from piisser_ml.bio import TAGS
 from piisser_ml.domain import ArtifactManifest, DetectedSpan, Example, LabeledSpan
 from piisser_ml.metrics import Metrics, calculate_metrics, gate_metrics
 from piisser_ml.model import _export_saved_model, build_model
-from piisser_ml.synthetic import generate_examples, training_arrays
+from piisser_ml.synthetic import Split, generate_examples
+from piisser_ml.tokenization import (
+    EncodedDataset,
+    TokenByteMapping,
+    create_tokenizer,
+    decode_token_predictions,
+    encode_examples,
+)
 
 _TRAINING_EXAMPLES = 2_000
 _VALIDATION_EXAMPLES = 400
@@ -39,14 +47,15 @@ _SYNTHETIC_RESULTS_LIMITATION = (
 @dataclass(frozen=True, slots=True)
 class _TrainingDependencies:
     configure_determinism: Callable[[int], None]
-    generate_examples: Callable[[str, int, int], tuple[Example, ...]]
-    training_arrays: Callable[
-        [tuple[Example, ...]],
-        tuple[np.ndarray, np.ndarray, np.ndarray],
+    generate_examples: Callable[[Split, int, int], tuple[Example, ...]]
+    create_tokenizer: Callable[[], BertTokenizer]
+    encode_examples: Callable[
+        [tuple[Example, ...], BertTokenizer],
+        EncodedDataset,
     ]
     build_model: Callable[[], keras.Model]
-    decode_bio: Callable[
-        [np.ndarray, np.ndarray, float],
+    decode_token_predictions: Callable[
+        [np.ndarray, tuple[TokenByteMapping, ...], float],
         tuple[DetectedSpan, ...],
     ]
     calculate_metrics: Callable[
@@ -71,22 +80,23 @@ def _configure_determinism(seed: int) -> None:
 
 
 def _decode_predictions(
-    examples: tuple[Example, ...],
+    encoded: EncodedDataset,
     probabilities: np.ndarray,
     decoder: Callable[
-        [np.ndarray, np.ndarray, float],
+        [np.ndarray, tuple[TokenByteMapping, ...], float],
         tuple[DetectedSpan, ...],
     ],
 ) -> tuple[tuple[DetectedSpan, ...], ...]:
     predictions: list[tuple[DetectedSpan, ...]] = []
-    for example, example_probabilities in zip(examples, probabilities, strict=True):
-        text_length = len(example.text.encode("ascii"))
-        relevant_probabilities = example_probabilities[:text_length]
-        tag_ids = np.argmax(relevant_probabilities, axis=-1).astype(np.int32)
+    for example_probabilities, token_to_bytes in zip(
+        probabilities,
+        encoded.token_to_bytes,
+        strict=True,
+    ):
         predictions.append(
             decoder(
-                tag_ids,
-                relevant_probabilities,
+                example_probabilities,
+                token_to_bytes,
                 _CONFIDENCE_THRESHOLD,
             )
         )
@@ -120,8 +130,7 @@ def _validate_written_artifact(
 def _model_card(manifest: ArtifactManifest, metrics: Metrics) -> str:
     return (
         "# PiiSSer ML Model Card\n\n"
-        "Character-level bidirectional LSTM for exact-span person and address "
-        "detection.\n\n"
+        "BERT Small token classifier for exact-span person and address detection.\n\n"
         "## Training\n\n"
         f"- Seed: {manifest.training_seed}\n"
         f"- Training examples: {_TRAINING_EXAMPLES}\n"
@@ -162,9 +171,10 @@ def _write_artifact(
 _DEPENDENCIES = _TrainingDependencies(
     configure_determinism=_configure_determinism,
     generate_examples=generate_examples,
-    training_arrays=training_arrays,
+    create_tokenizer=create_tokenizer,
+    encode_examples=encode_examples,
     build_model=build_model,
-    decode_bio=decode_bio,
+    decode_token_predictions=decode_token_predictions,
     calculate_metrics=calculate_metrics,
     gate_metrics=gate_metrics,
     export_saved_model=_export_saved_model,
@@ -196,16 +206,21 @@ def train_and_export(output_dir: Path, seed: int) -> ArtifactManifest:
         _TEST_EXAMPLES,
         seed + 2,
     )
-    training_data = dependencies.training_arrays(training_examples)
-    validation_data = dependencies.training_arrays(validation_examples)
-    test_characters, _, _ = dependencies.training_arrays(test_examples)
+    tokenizer = dependencies.create_tokenizer()
+    training_data = dependencies.encode_examples(training_examples, tokenizer)
+    validation_data = dependencies.encode_examples(validation_examples, tokenizer)
+    test_data = dependencies.encode_examples(test_examples, tokenizer)
 
     model = dependencies.build_model()
     model.fit(
-        training_data[0],
-        training_data[1],
-        sample_weight=training_data[2],
-        validation_data=validation_data,
+        training_data.model_inputs(),
+        training_data.label_ids,
+        sample_weight=training_data.sample_weights,
+        validation_data=(
+            validation_data.model_inputs(),
+            validation_data.label_ids,
+            validation_data.sample_weights,
+        ),
         batch_size=_BATCH_SIZE,
         epochs=_MAX_EPOCHS,
         callbacks=[
@@ -218,12 +233,16 @@ def train_and_export(output_dir: Path, seed: int) -> ArtifactManifest:
         verbose=0,
     )
 
-    logits = model.predict(test_characters, batch_size=_BATCH_SIZE, verbose=0)
+    logits = model.predict(
+        test_data.model_inputs(),
+        batch_size=_BATCH_SIZE,
+        verbose=0,
+    )
     probabilities = tf.nn.softmax(logits, axis=-1).numpy()
     actual = _decode_predictions(
-        test_examples,
+        test_data,
         probabilities,
-        dependencies.decode_bio,
+        dependencies.decode_token_predictions,
     )
     expected = tuple(example.spans for example in test_examples)
     metrics = dependencies.calculate_metrics(expected, actual)

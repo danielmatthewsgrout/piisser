@@ -8,9 +8,10 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
+    "keras-hub>=0.30.0",
     "numpy>=2.5.1",
     "starlette>=1.3.1",
-    "tensorflow>=2.21.0",
+    "tensorflow<2.21",
     "uvicorn>=0.52.1",
 ]
 
@@ -25,13 +26,22 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "httpx>=0.28.1",
+    "mypy>=2.3.0",
     "pytest>=9.1.1",
     "ruff>=0.16.1",
 ]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+filterwarnings = [
+    "ignore:builtin type SwigPyPacked has no __module__ attribute:DeprecationWarning",
+    "ignore:builtin type SwigPyObject has no __module__ attribute:DeprecationWarning",
+    "ignore:builtin type swigvarlink has no __module__ attribute:DeprecationWarning",
+]
 
 [tool.ruff]
 src = ["src"]
 target-version = "py313"
+
+[tool.mypy]
+ignore_missing_imports = true

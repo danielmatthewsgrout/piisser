@@ -1,9 +1,11 @@
 from pathlib import Path
 
 import tensorflow as tf
+from keras_hub.models import BertBackbone
 from tensorflow import keras
 
 from piisser_ml.bio import TAGS
+from piisser_ml.tokenization import PRESET, SEQUENCE_LENGTH
 
 
 class _ServingModule(tf.Module):
@@ -12,30 +14,73 @@ class _ServingModule(tf.Module):
         self.model = model
 
     @tf.function(
-        input_signature=[tf.TensorSpec((None, 512), dtype=tf.int32, name="characters")],
+        input_signature=[
+            tf.TensorSpec(
+                (None, SEQUENCE_LENGTH),
+                dtype=tf.int32,
+                name="token_ids",
+            ),
+            tf.TensorSpec(
+                (None, SEQUENCE_LENGTH),
+                dtype=tf.int32,
+                name="segment_ids",
+            ),
+            tf.TensorSpec(
+                (None, SEQUENCE_LENGTH),
+                dtype=tf.int32,
+                name="padding_mask",
+            ),
+        ],
         autograph=False,
     )
-    def serve(self, characters: tf.Tensor) -> dict[str, tf.Tensor]:
-        return {"logits": self.model(characters, training=False)}
+    def serve(
+        self,
+        token_ids: tf.Tensor,
+        segment_ids: tf.Tensor,
+        padding_mask: tf.Tensor,
+    ) -> dict[str, tf.Tensor]:
+        inputs = {
+            "token_ids": token_ids,
+            "segment_ids": segment_ids,
+            "padding_mask": padding_mask,
+        }
+        return {"logits": self.model(inputs, training=False)}
 
 
-def build_model() -> keras.Model:
-    characters = keras.Input(shape=(512,), dtype="int32", name="characters")
-    embedded = keras.layers.Embedding(
-        input_dim=129,
-        output_dim=24,
-        mask_zero=True,
-        name="character_embedding",
-    )(characters)
-    encoded = keras.layers.Bidirectional(
-        keras.layers.LSTM(32, return_sequences=True),
-        name="context",
-    )(embedded)
-    logits = keras.layers.Dense(len(TAGS), name="logits")(encoded)
-    model = keras.Model(characters, logits)
+def build_model(backbone: BertBackbone | None = None) -> keras.Model:
+    if backbone is None:
+        backbone = BertBackbone.from_preset(PRESET)
+    backbone.trainable = True
+    backbone.get_layer("pooled_dense").trainable = False
+
+    inputs = {
+        "token_ids": keras.Input(
+            shape=(SEQUENCE_LENGTH,),
+            dtype="int32",
+            name="token_ids",
+        ),
+        "segment_ids": keras.Input(
+            shape=(SEQUENCE_LENGTH,),
+            dtype="int32",
+            name="segment_ids",
+        ),
+        "padding_mask": keras.Input(
+            shape=(SEQUENCE_LENGTH,),
+            dtype="int32",
+            name="padding_mask",
+        ),
+    }
+    sequence_output = backbone(inputs)["sequence_output"]
+    dropped = keras.layers.Dropout(0.1, name="token_dropout")(sequence_output)
+    logits = keras.layers.Dense(len(TAGS), name="token_logits")(dropped)
+    model = keras.Model(inputs=inputs, outputs=logits)
     model.compile(
-        optimizer=keras.optimizers.Adam(learning_rate=0.001),
+        optimizer=keras.optimizers.Adam(learning_rate=2e-5),
         loss=keras.losses.SparseCategoricalCrossentropy(from_logits=True),
+        weighted_metrics=[
+            keras.metrics.SparseCategoricalAccuracy(name="accuracy"),
+        ],
+        jit_compile=False,
     )
     return model
 

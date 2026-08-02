@@ -14,6 +14,7 @@ from piisser_ml.artifacts import VOCABULARY_SHA256
 from piisser_ml.bio import TAGS
 from piisser_ml.domain import ArtifactManifest, Example
 from piisser_ml.metrics import EntityMetrics, Metrics
+from piisser_ml.tokenization import EncodedDataset, TokenByteMapping
 
 SYNTHETIC_RESULTS_LIMITATION = (
     "Evaluation uses synthetic data only; results do not establish performance "
@@ -183,31 +184,38 @@ def test_written_artifact_rejects_missing_model_card_content(
 
 class _FakeModel:
     def __init__(self) -> None:
+        self.fit_inputs: dict[str, np.ndarray] | None = None
+        self.fit_labels: np.ndarray | None = None
         self.fit_kwargs: dict[str, object] = {}
+        self.predict_inputs: dict[str, np.ndarray] | None = None
 
     def fit(
         self,
-        characters: np.ndarray,
+        inputs: dict[str, np.ndarray],
         labels: np.ndarray,
         **kwargs: object,
     ) -> SimpleNamespace:
+        self.fit_inputs = inputs
+        self.fit_labels = labels
         self.fit_kwargs = kwargs
         return SimpleNamespace(history={"loss": [0.0]})
 
     def predict(
         self,
-        characters: np.ndarray,
+        inputs: dict[str, np.ndarray],
         batch_size: int,
         verbose: int,
     ) -> np.ndarray:
-        return np.zeros((characters.shape[0], 512, 5), dtype=np.float32)
+        self.predict_inputs = inputs
+        return np.zeros((inputs["token_ids"].shape[0], 128, 5), dtype=np.float32)
 
 
 class _Recorder:
     def __init__(self) -> None:
         self.configured_seeds: list[int] = []
         self.generated: list[tuple[str, int, int]] = []
-        self.arrays: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        self.encoded: list[EncodedDataset] = []
+        self.tokenizers: list[object] = []
         self.thresholds: list[float] = []
         self.events: list[str] = []
         self.promotions: list[tuple[Path, Path]] = []
@@ -233,6 +241,8 @@ def training_dependencies(
     gate_error: Exception | None = None,
     load_error: Exception | None = None,
 ) -> training._TrainingDependencies:
+    tokenizer = object()
+
     def configure(configured_seed: int) -> None:
         recorder.configured_seeds.append(configured_seed)
 
@@ -240,21 +250,31 @@ def training_dependencies(
         recorder.generated.append((split, count, split_seed))
         return (Example("A", ()),)
 
-    def arrays(
+    def create_tokenizer() -> object:
+        recorder.tokenizers.append(tokenizer)
+        return tokenizer
+
+    def encode(
         examples: tuple[Example, ...],
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        shape = (len(examples), 512)
-        result = (
-            np.zeros(shape, dtype=np.int32),
-            np.zeros(shape, dtype=np.int32),
-            np.ones(shape, dtype=np.float32),
+        supplied_tokenizer: object,
+    ) -> EncodedDataset:
+        assert supplied_tokenizer is tokenizer
+        shape = (len(examples), 128)
+        result = EncodedDataset(
+            token_ids=np.zeros(shape, dtype=np.int32),
+            segment_ids=np.zeros(shape, dtype=np.int32),
+            padding_mask=np.ones(shape, dtype=np.int32),
+            label_ids=np.zeros(shape, dtype=np.int32),
+            sample_weights=np.ones(shape, dtype=np.float32),
+            token_to_bytes=tuple((TokenByteMapping(1, 0, 1, True),) for _ in examples),
+            max_sequence_tokens=3,
         )
-        recorder.arrays.append(result)
+        recorder.encoded.append(result)
         return result
 
     def decode(
-        tag_ids: np.ndarray,
         probabilities: np.ndarray,
+        token_to_bytes: tuple[TokenByteMapping, ...],
         threshold: float,
     ) -> tuple[()]:
         recorder.thresholds.append(threshold)
@@ -289,9 +309,10 @@ def training_dependencies(
     return training._TrainingDependencies(
         configure_determinism=configure,
         generate_examples=generate,
-        training_arrays=arrays,
+        create_tokenizer=create_tokenizer,
+        encode_examples=encode,
         build_model=lambda: model,
-        decode_bio=decode,
+        decode_token_predictions=decode,
         calculate_metrics=calculate,
         gate_metrics=gate,
         export_saved_model=export,
@@ -319,7 +340,20 @@ def test_train_and_export_orchestrates_bounded_pipeline(
         ("validation", 400, seed + 1),
         ("test", 400, seed + 2),
     ]
-    assert model.fit_kwargs["validation_data"] is recorder.arrays[1]
+    assert len(recorder.tokenizers) == 1
+    assert len(recorder.encoded) == 3
+    assert model.fit_inputs is not None
+    assert model.fit_inputs["token_ids"] is recorder.encoded[0].token_ids
+    assert model.fit_labels is recorder.encoded[0].label_ids
+    assert model.fit_kwargs["sample_weight"] is recorder.encoded[0].sample_weights
+    validation_data = model.fit_kwargs["validation_data"]
+    assert isinstance(validation_data, tuple)
+    assert validation_data[0]["token_ids"] is recorder.encoded[1].token_ids
+    assert validation_data[1] is recorder.encoded[1].label_ids
+    assert validation_data[2] is recorder.encoded[1].sample_weights
+    assert model.predict_inputs is not None
+    assert model.predict_inputs["token_ids"] is recorder.encoded[2].token_ids
+    assert model.fit_kwargs["batch_size"] == 32
     assert model.fit_kwargs["epochs"] == 8
     callbacks = model.fit_kwargs["callbacks"]
     assert isinstance(callbacks, list)
@@ -327,6 +361,7 @@ def test_train_and_export_orchestrates_bounded_pipeline(
     early_stopping = callbacks[0]
     assert isinstance(early_stopping, keras.callbacks.EarlyStopping)
     assert early_stopping.monitor == "val_loss"
+    assert early_stopping.patience == 2
     assert early_stopping.restore_best_weights is True
     assert recorder.thresholds == [0.80]
     assert recorder.events.index("gate") < recorder.events.index("export")
@@ -339,6 +374,7 @@ def test_train_and_export_orchestrates_bounded_pipeline(
     assert SYNTHETIC_RESULTS_LIMITATION in (output_dir / "model-card.md").read_text(
         encoding="utf-8"
     )
+    assert "BERT Small" in (output_dir / "model-card.md").read_text(encoding="utf-8")
     assert manifest == artifact_manifest(seed)
 
 

@@ -12,7 +12,7 @@ from typing import Any
 import tensorflow as tf
 
 from piisser_ml.bio import TAGS
-from piisser_ml.domain import ArtifactManifest
+from piisser_ml.domain import ArtifactManifest, EntitySubtype
 from piisser_ml.metrics import EntityMetrics, Metrics, gate_metrics
 
 VOCABULARY_SHA256 = hashlib.sha256(bytes(range(128))).hexdigest()
@@ -159,7 +159,11 @@ def _require_metrics_fields(
 
 
 def _metric_value(value: object, field: str) -> float:
-    if type(value) not in (int, float) or not isfinite(value):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not isfinite(value)
+    ):
         raise ValueError(f"{field} metrics value must be finite")
     return float(value)
 
@@ -180,7 +184,7 @@ def load_metrics(path: Path) -> Metrics:
         frozenset({"person", "address"}),
         "subtype",
     )
-    by_subtype = {}
+    by_subtype: dict[EntitySubtype, EntityMetrics] = {}
     for sub_type in ("person", "address"):
         raw_metrics = _require_metrics_fields(
             raw_by_subtype[sub_type],
