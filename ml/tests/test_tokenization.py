@@ -46,6 +46,7 @@ def decode_tags(
     tags: tuple[str, ...],
     confidences: tuple[float, ...],
     offsets: tuple[tuple[int, int], ...],
+    threshold: float = 0.80,
 ) -> tuple[DetectedSpan, ...]:
     probabilities = np.empty((len(tags), len(TAGS)), dtype=np.float32)
     for row, (tag, confidence) in enumerate(zip(tags, confidences, strict=True)):
@@ -55,7 +56,7 @@ def decode_tags(
         TokenByteMapping(index, start, end, True)
         for index, (start, end) in enumerate(offsets)
     )
-    return decode_token_predictions(probabilities, mappings, threshold=0.80)
+    return decode_token_predictions(probabilities, mappings, threshold=threshold)
 
 
 class RecordingTokenizer:
@@ -331,6 +332,7 @@ def test_decoder_uses_arithmetic_mean_entity_confidence() -> None:
         ("B-PERSON", "I-PERSON"),
         (0.90, 0.70),
         ((0, 3), (4, 7)),
+        threshold=0.79,
     ) == (DetectedSpan("person", 0, 7, pytest.approx(0.80)),)
 
 
@@ -342,6 +344,17 @@ def test_decoder_accepts_confidence_exactly_at_threshold() -> None:
 
 def test_decoder_rejects_confidence_below_threshold() -> None:
     assert decode_tags(("B-PERSON",), (0.79,), ((0, 3),)) == ()
+
+
+def test_decoder_rejects_nearest_float32_below_threshold() -> None:
+    nearest_below = float(
+        np.nextafter(
+            np.float32(0.80),
+            np.float32(-np.inf),
+        )
+    )
+
+    assert decode_tags(("B-PERSON",), (nearest_below,), ((0, 3),)) == ()
 
 
 def test_encode_examples_rejects_overlong_training_example(tokenizer) -> None:

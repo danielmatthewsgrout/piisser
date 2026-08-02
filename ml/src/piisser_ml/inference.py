@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from dataclasses import dataclass
 from math import isfinite
+from threading import BoundedSemaphore
 from typing import Any
 
 import numpy as np
@@ -10,10 +11,13 @@ import tensorflow as tf
 
 from piisser_ml.artifacts import LoadedArtifact
 from piisser_ml.domain import DetectedSpan
-from piisser_ml.model_output import (
-    probabilities_from_outputs,
-    validate_probabilities,
+from piisser_ml.errors import (
+    InferenceBusyError,
+    InferenceExecutionError,
+    InputComplexityError,
+    OutputComplexityError,
 )
+from piisser_ml.model_output import probabilities_from_outputs
 from piisser_ml.tokenization import (
     ASCII_TOKEN_PATTERN,
     SEQUENCE_LENGTH,
@@ -22,19 +26,15 @@ from piisser_ml.tokenization import (
 )
 
 _DEFAULT_MAX_INPUT_BYTES = 1_048_576
-_MAX_UNIQUE_WORDPIECES = 262_144
+_MAX_PRETOKENS = 24_000
+_MAX_UNIQUE_WORDPIECES = 24_000
+_MAX_MODEL_WINDOWS = 256
+_MAX_ENTITIES = 1_000
 _TOKENIZER_BATCH_SIZE = 256
 _MODEL_BATCH_SIZE = 32
 _SUPPORTED_CONTROLS = frozenset((0x09, 0x0A, 0x0D))
 _SUPPORTED_SUBTYPES = frozenset(("person", "address"))
-
-
-class InputComplexityError(ValueError):
-    pass
-
-
-class InferenceExecutionError(RuntimeError):
-    pass
+_INFERENCE_SEMAPHORE = BoundedSemaphore(1)
 
 
 @dataclass(slots=True)
@@ -155,6 +155,18 @@ def _preflight_wordpieces(
                 raise InputComplexityError("input complexity limit exceeded")
     finally:
         stream.close()
+    return count
+
+
+def _preflight_pretokens(
+    text: bytearray,
+    budget: int = _MAX_PRETOKENS,
+) -> int:
+    count = 0
+    for _ in ASCII_TOKEN_PATTERN.finditer(text):
+        count += 1
+        if count > budget:
+            raise InputComplexityError("input complexity limit exceeded")
     return count
 
 
@@ -364,39 +376,59 @@ class InferenceEngine:
             del text
             raise ValueError(f"inference input exceeds {limit} input limit")
 
-        text_copy = bytearray(text)
-        del text
+        if not _INFERENCE_SEMAPHORE.acquire(blocking=False):
+            del text
+            raise InferenceBusyError("inference is busy") from None
+
+        text_copy: bytearray | None = None
+        try:
+            text_copy = bytearray(text)
+            del text
+            return self._detect_locked(text_copy, text_length)
+        finally:
+            if text_copy is not None:
+                text_copy[:] = bytes(text_length)
+            _INFERENCE_SEMAPHORE.release()
+
+    def _detect_locked(
+        self,
+        text: bytearray,
+        text_length: int,
+    ) -> tuple[DetectedSpan, ...]:
         if any(
             value not in _SUPPORTED_CONTROLS and not 0x20 <= value <= 0x7E
-            for value in text_copy
+            for value in text
         ):
-            text_copy[:] = bytes(text_length)
             raise ValueError("input contains an unsupported ASCII byte")
-        if not text_copy:
-            text_copy[:] = bytes(text_length)
+        if not text:
             return ()
 
-        complexity_failure = False
+        input_complexity_failure = False
+        output_complexity_failure = False
         execution_failure = False
         spans: tuple[DetectedSpan, ...] = ()
         try:
+            _preflight_pretokens(text)
             _preflight_wordpieces(
-                text_copy,
+                text,
                 self._artifact.tokenizer,
             )
-            spans = self._infer_stream(text_copy)
+            spans = self._infer_stream(text)
             spans = self._validate_spans(spans, text_length)
         except InputComplexityError as error:
             error.__traceback__ = None
-            complexity_failure = True
+            input_complexity_failure = True
+        except OutputComplexityError as error:
+            error.__traceback__ = None
+            output_complexity_failure = True
         except Exception as error:  # noqa: BLE001
             error.__traceback__ = None
             execution_failure = True
-        finally:
-            text_copy[:] = bytes(text_length)
 
-        if complexity_failure:
+        if input_complexity_failure:
             raise InputComplexityError("input complexity limit exceeded") from None
+        if output_complexity_failure:
+            raise OutputComplexityError("output complexity limit exceeded") from None
         if execution_failure:
             raise InferenceExecutionError("inference failed") from None
         return spans
@@ -409,9 +441,19 @@ class InferenceEngine:
             self._artifact.manifest.token_overlap,
         )
         batch: list[_StreamingWindow] = []
-        merger = _ProbabilityMerger(TokenPredictionDecoder(self._threshold))
+        merger = _ProbabilityMerger(
+            TokenPredictionDecoder(
+                self._threshold,
+                max_entities=_MAX_ENTITIES,
+            )
+        )
+        window_count = 0
         try:
             for window in windows:
+                window_count += 1
+                if window_count > _MAX_MODEL_WINDOWS:
+                    window.clear()
+                    raise InputComplexityError("input complexity limit exceeded")
                 batch.append(window)
                 if len(batch) == _MODEL_BATCH_SIZE:
                     self._infer_batch(batch, merger)
@@ -467,10 +509,6 @@ class InferenceEngine:
         batch_size: int,
     ) -> np.ndarray:
         return probabilities_from_outputs(outputs, batch_size)
-
-    @staticmethod
-    def _validate_probabilities(probabilities: np.ndarray) -> None:
-        validate_probabilities(probabilities)
 
     @staticmethod
     def _validate_spans(

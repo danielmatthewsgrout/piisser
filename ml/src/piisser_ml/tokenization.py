@@ -12,6 +12,7 @@ from keras_hub.models import BertTokenizer
 
 from piisser_ml.bio import TAG_TO_ID, TAGS
 from piisser_ml.domain import DetectedSpan, EntitySubtype, Example
+from piisser_ml.errors import OutputComplexityError
 
 PRESET = "bert_small_en_uncased"
 SEQUENCE_LENGTH = 128
@@ -433,14 +434,23 @@ def encode_examples(
 
 
 class TokenPredictionDecoder:
-    def __init__(self, threshold: float) -> None:
+    def __init__(
+        self,
+        threshold: float,
+        max_entities: int | None = None,
+    ) -> None:
         if (
             isinstance(threshold, bool)
             or not isfinite(threshold)
             or not 0.0 <= threshold <= 1.0
         ):
             raise ValueError("confidence threshold must be between 0 and 1")
+        if max_entities is not None and (
+            type(max_entities) is not int or max_entities <= 0
+        ):
+            raise ValueError("maximum entities must be a positive integer")
         self._threshold = threshold
+        self._max_entities = max_entities
         self._detected: list[DetectedSpan] = []
         self._current_sub_type: EntitySubtype | None = None
         self._current_start = 0
@@ -479,12 +489,12 @@ class TokenPredictionDecoder:
     def _flush(self) -> None:
         if self._current_sub_type is not None:
             confidence = self._confidence_sum / self._tag_count
-            if confidence >= self._threshold or np.isclose(
-                confidence,
-                self._threshold,
-                rtol=0.0,
-                atol=1e-6,
-            ):
+            if confidence >= self._threshold:
+                if (
+                    self._max_entities is not None
+                    and len(self._detected) >= self._max_entities
+                ):
+                    raise OutputComplexityError("output complexity limit exceeded")
                 self._detected.append(
                     DetectedSpan(
                         self._current_sub_type,

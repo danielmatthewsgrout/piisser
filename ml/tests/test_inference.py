@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import threading
+import time
 import tracemalloc
 from collections.abc import Callable
 
@@ -61,6 +63,12 @@ class OnePieceTokenizer:
         if self.failure is not None:
             raise self.failure
         return [[5] for _ in range(values.shape[0])]
+
+
+class TwoPieceTokenizer(OnePieceTokenizer):
+    def __call__(self, values):
+        self.batch_sizes.append(int(values.shape[0]))
+        return [[5, 6] for _ in range(values.shape[0])]
 
 
 class FakeSignature:
@@ -358,6 +366,68 @@ def test_preflight_enforces_unique_wordpiece_budget() -> None:
         preflight(bytearray(b"....."), tokenizer, 4)
 
 
+def test_operational_limits_are_fixed() -> None:
+    assert inference_module._MAX_PRETOKENS == 24_000
+    assert inference_module._MAX_UNIQUE_WORDPIECES == 24_000
+    assert inference_module._MAX_MODEL_WINDOWS == 256
+    assert inference_module._MAX_ENTITIES == 1_000
+
+
+def test_pretoken_limit_rejects_before_tokenizer_or_model() -> None:
+    tokenizer = OnePieceTokenizer()
+    signature = FakeSignature()
+    engine = InferenceEngine(_artifact(signature, tokenizer), 0.80)
+
+    with pytest.raises(inference_module.InputComplexityError) as raised:
+        engine.detect(b"." * 24_001)
+
+    assert tokenizer.batch_sizes == []
+    assert signature.inputs == []
+    assert raised.value.__context__ is None
+
+
+def test_wordpiece_limit_rejects_before_model() -> None:
+    tokenizer = TwoPieceTokenizer()
+    signature = FakeSignature()
+    engine = InferenceEngine(_artifact(signature, tokenizer), 0.80)
+
+    with pytest.raises(inference_module.InputComplexityError):
+        engine.detect(b"." * 12_001)
+
+    assert tokenizer.batch_sizes
+    assert max(tokenizer.batch_sizes) <= 256
+    assert signature.inputs == []
+
+
+def test_maximum_accepted_workload_uses_eight_model_calls() -> None:
+    tokenizer = OnePieceTokenizer()
+    signature = FakeSignature()
+    engine = InferenceEngine(_artifact(signature, tokenizer), 0.80)
+
+    assert engine.detect(b"." * 24_000) == ()
+
+    batch_sizes = [snapshot["token_ids"].shape[0] for snapshot in signature.snapshots]
+    assert sum(batch_sizes) == 255
+    assert len(batch_sizes) == 8
+    assert max(batch_sizes) == 32
+    assert tokenizer.batch_sizes
+    assert max(tokenizer.batch_sizes) <= 256
+
+
+def test_model_window_limit_rejects_before_next_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(inference_module, "_MAX_MODEL_WINDOWS", 64)
+    signature = FakeSignature()
+    engine = InferenceEngine(_artifact(signature, OnePieceTokenizer()), 0.80)
+
+    with pytest.raises(inference_module.InputComplexityError):
+        engine.detect(b"." * 6_200)
+
+    assert len(signature.snapshots) == 2
+    assert sum(snapshot["token_ids"].shape[0] for snapshot in signature.snapshots) == 64
+
+
 def test_exact_boundary_punctuation_rejected_with_bounded_memory() -> None:
     tokenizer = OnePieceTokenizer()
     signature = FakeSignature()
@@ -375,8 +445,7 @@ def test_exact_boundary_punctuation_rejected_with_bounded_memory() -> None:
 
     assert peak < 32 * 1_048_576
     assert signature.inputs == []
-    assert tokenizer.batch_sizes
-    assert max(tokenizer.batch_sizes) <= 256
+    assert tokenizer.batch_sizes == []
     assert raised.value.__context__ is None
     assert "." * 64 not in _internal_traceback_text(raised.value)
 
@@ -412,6 +481,115 @@ def test_model_failure_raises_sanitized_exception_without_plaintext() -> None:
     internal_text = _internal_traceback_text(raised.value)
     assert "PRIVATE" not in internal_text
     assert "Ada" not in internal_text
+
+
+def test_entity_limit_aborts_with_sanitized_output_complexity() -> None:
+    def all_entities(
+        token_ids: np.ndarray,
+        _: np.ndarray,
+        __: np.ndarray,
+    ) -> object:
+        tag_ids = np.full(token_ids.shape, TAG_TO_ID["B-PERSON"], dtype=np.int32)
+        return {"logits": _strong_logits(tag_ids)}
+
+    marker = b"PRIVATE " + b"." * 1_001
+    signature = FakeSignature(responder=all_entities)
+    engine = InferenceEngine(_artifact(signature, OnePieceTokenizer()), 0.80)
+
+    with pytest.raises(inference_module.OutputComplexityError) as raised:
+        engine.detect(marker)
+
+    assert raised.value.__context__ is None
+    internal_text = _internal_traceback_text(raised.value)
+    assert "PRIVATE" not in internal_text
+    assert "." * 64 not in internal_text
+    assert len(signature.snapshots) == 1
+
+
+def test_concurrent_inference_fails_fast_and_releases_after_success() -> None:
+    started = threading.Event()
+    release = threading.Event()
+    call_lock = threading.Lock()
+    call_count = 0
+
+    def block_first(
+        token_ids: np.ndarray,
+        _: np.ndarray,
+        __: np.ndarray,
+    ) -> object:
+        nonlocal call_count
+        with call_lock:
+            call_count += 1
+            current_call = call_count
+        if current_call == 1:
+            started.set()
+            release.wait(5.0)
+        tag_ids = np.zeros(token_ids.shape, dtype=np.int32)
+        return {"logits": _strong_logits(tag_ids)}
+
+    engine = InferenceEngine(
+        _artifact(FakeSignature(responder=block_first)),
+        0.80,
+    )
+    first_results: list[tuple[DetectedSpan, ...]] = []
+    first_errors: list[BaseException] = []
+
+    def run_first() -> None:
+        try:
+            first_results.append(engine.detect(b"Ada"))
+        except (RuntimeError, TypeError, ValueError) as error:
+            first_errors.append(error)
+
+    worker = threading.Thread(target=run_first)
+    worker.start()
+    assert started.wait(2.0)
+    started_at = time.monotonic()
+    try:
+        with pytest.raises(inference_module.InferenceBusyError) as raised:
+            engine.detect(b"PRIVATE Ada")
+        assert time.monotonic() - started_at < 0.25
+        assert raised.value.__context__ is None
+        internal_text = _internal_traceback_text(raised.value)
+        assert "PRIVATE" not in internal_text
+        assert "Ada" not in internal_text
+    finally:
+        release.set()
+        worker.join(5.0)
+
+    assert not worker.is_alive()
+    assert first_errors == []
+    assert first_results == [()]
+    assert engine.detect(b"Ada") == ()
+
+
+def test_inference_slot_releases_after_failure() -> None:
+    call_count = 0
+
+    def fail_once(
+        token_ids: np.ndarray,
+        _: np.ndarray,
+        __: np.ndarray,
+    ) -> object:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            raise RuntimeError("model failed")
+        tag_ids = np.zeros(token_ids.shape, dtype=np.int32)
+        return {"logits": _strong_logits(tag_ids)}
+
+    engine = InferenceEngine(
+        _artifact(FakeSignature(responder=fail_once)),
+        0.80,
+    )
+
+    with pytest.raises(inference_module.InferenceExecutionError):
+        engine.detect(b"Ada")
+
+    assert engine.detect(b"Ada") == ()
+
+
+def test_inference_engine_has_no_dead_probability_wrapper() -> None:
+    assert not hasattr(InferenceEngine, "_validate_probabilities")
 
 
 def test_detect_accepts_exact_supported_ascii_set() -> None:

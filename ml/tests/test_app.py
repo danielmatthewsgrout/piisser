@@ -404,6 +404,40 @@ def test_infer_maps_input_complexity_to_generic_422() -> None:
     assert "PRIVATE" not in response.text
 
 
+def test_infer_maps_output_complexity_to_generic_422() -> None:
+    engine = StubEngine(
+        failure=app_module.OutputComplexityError("PRIVATE output is too complex")
+    )
+
+    response = request_for(
+        engine,
+        "POST",
+        "/infer",
+        content=b"PRIVATE",
+        headers={"content-type": "application/octet-stream"},
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {"error": "output too complex"}
+    assert "PRIVATE" not in response.text
+
+
+def test_infer_maps_busy_inference_to_generic_503() -> None:
+    engine = StubEngine(failure=app_module.InferenceBusyError("PRIVATE busy"))
+
+    response = request_for(
+        engine,
+        "POST",
+        "/infer",
+        content=b"PRIVATE",
+        headers={"content-type": "application/octet-stream"},
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {"error": "inference busy"}
+    assert "PRIVATE" not in response.text
+
+
 def test_infer_returns_metadata_only() -> None:
     marker = b"PRIVATE Ada Lovelace"
     engine = StubEngine((DetectedSpan("person", 8, 20, 0.99),))
@@ -442,6 +476,18 @@ def test_infer_returns_metadata_only() -> None:
             b"PRIVATE",
             1_048_576,
             500,
+        ),
+        (
+            StubEngine(failure=app_module.OutputComplexityError("failed")),
+            b"PRIVATE",
+            1_048_576,
+            422,
+        ),
+        (
+            StubEngine(failure=app_module.InferenceBusyError("busy")),
+            b"PRIVATE",
+            1_048_576,
+            503,
         ),
     ),
 )
