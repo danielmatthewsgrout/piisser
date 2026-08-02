@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import tensorflow as tf
@@ -9,9 +10,26 @@ from piisser_ml.tokenization import PRESET, SEQUENCE_LENGTH
 
 
 class _ServingModule(tf.Module):
-    def __init__(self, model: keras.Model) -> None:
+    def __init__(
+        self,
+        model: keras.Model,
+        vocabulary_sha256: str,
+        vocabulary_size: int,
+    ) -> None:
         super().__init__()
         self.model = model
+        self._artifact_metadata = json.dumps(
+            {
+                "vocabulary_sha256": vocabulary_sha256,
+                "vocabulary_size": vocabulary_size,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    @tf.function(input_signature=[], autograph=False)
+    def artifact_metadata(self) -> tf.Tensor:
+        return tf.constant(self._artifact_metadata)
 
     @tf.function(
         input_signature=[
@@ -85,8 +103,17 @@ def build_model(backbone: BertBackbone | None = None) -> keras.Model:
     return model
 
 
-def _export_saved_model(model: keras.Model, path: Path) -> None:
-    serving_module = _ServingModule(model)
+def _export_saved_model(
+    model: keras.Model,
+    path: Path,
+    vocabulary_sha256: str,
+    vocabulary_size: int,
+) -> None:
+    serving_module = _ServingModule(
+        model,
+        vocabulary_sha256,
+        vocabulary_size,
+    )
     tf.saved_model.save(
         serving_module,
         str(path),

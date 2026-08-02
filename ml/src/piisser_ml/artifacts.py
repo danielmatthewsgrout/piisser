@@ -6,16 +6,18 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from math import isfinite
+from math import isclose, isfinite
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import tensorflow as tf
 from keras_hub.models import BertTokenizer
 
 from piisser_ml.bio import TAGS
 from piisser_ml.domain import ArtifactManifest, EntitySubtype
 from piisser_ml.metrics import EntityMetrics, Metrics, gate_metrics
+from piisser_ml.model_output import probabilities_from_outputs
 from piisser_ml.tokenization import (
     PRESET,
     SEQUENCE_LENGTH,
@@ -38,6 +40,12 @@ _METRICS_FIELDS = frozenset(
     {"macro_precision", "macro_recall", "macro_f1", "by_subtype"}
 )
 _ENTITY_METRICS_FIELDS = frozenset({"precision", "recall", "f1"})
+_MODEL_METADATA_FIELDS = frozenset({"vocabulary_sha256", "vocabulary_size"})
+_METRIC_TOLERANCE = 1e-6
+SYNTHETIC_RESULTS_LIMITATION = (
+    "Evaluation uses synthetic data only; results do not establish performance "
+    "on real-world personal data."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +132,42 @@ def _read_manifest(path: Path) -> ArtifactManifest:
     )
 
 
+def _metadata_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate model metadata field: {key}")
+        result[key] = value
+    return result
+
+
+def _read_model_metadata(saved_model: Any) -> tuple[str, int]:
+    try:
+        raw_metadata = saved_model.artifact_metadata().numpy()
+    except (AttributeError, TypeError, ValueError) as error:
+        raise ValueError("SavedModel binding metadata is missing") from error
+    try:
+        metadata = json.loads(
+            raw_metadata.decode("utf-8"),
+            object_pairs_hook=_metadata_object,
+        )
+    except (AttributeError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("SavedModel binding metadata is malformed") from error
+    if not isinstance(metadata, dict) or set(metadata) != _MODEL_METADATA_FIELDS:
+        raise ValueError("SavedModel binding metadata fields do not match")
+
+    vocabulary_sha256 = metadata["vocabulary_sha256"]
+    vocabulary_size = metadata["vocabulary_size"]
+    if (
+        type(vocabulary_sha256) is not str
+        or re.fullmatch(r"[0-9a-f]{64}", vocabulary_sha256) is None
+        or type(vocabulary_size) is not int
+        or vocabulary_size <= 0
+    ):
+        raise ValueError("SavedModel binding metadata is malformed")
+    return vocabulary_sha256, vocabulary_size
+
+
 def _validate_signature(
     signature: tf.types.experimental.ConcreteFunction,
 ) -> None:
@@ -149,6 +193,49 @@ def _validate_signature(
         raise ValueError("serve signature logits output is invalid")
 
 
+def _run_canary(
+    signature: tf.types.experimental.ConcreteFunction,
+    tokenizer: BertTokenizer,
+    vocabulary: list[str],
+) -> None:
+    vocabulary_size = len(vocabulary)
+    canary_ids = tuple(
+        dict.fromkeys(
+            (
+                int(tokenizer.pad_token_id),
+                vocabulary.index("[UNK]"),
+                int(tokenizer.cls_token_id),
+                int(tokenizer.sep_token_id),
+                int(tokenizer.mask_token_id),
+                vocabulary_size - 1,
+            )
+        )
+    )
+    token_ids = np.full(
+        (1, SEQUENCE_LENGTH),
+        int(tokenizer.pad_token_id),
+        dtype=np.int32,
+    )
+    segment_ids = np.zeros((1, SEQUENCE_LENGTH), dtype=np.int32)
+    padding_mask = np.zeros((1, SEQUENCE_LENGTH), dtype=np.int32)
+    token_ids[0, : len(canary_ids)] = canary_ids
+    padding_mask[0, : len(canary_ids)] = 1
+    try:
+        try:
+            outputs = signature(
+                token_ids=token_ids,
+                segment_ids=segment_ids,
+                padding_mask=padding_mask,
+            )
+        except Exception as error:
+            raise ValueError("artifact canary execution failed") from error
+        probabilities_from_outputs(outputs, 1)
+    finally:
+        token_ids.fill(0)
+        segment_ids.fill(0)
+        padding_mask.fill(0)
+
+
 def load_artifact(path: Path) -> LoadedArtifact:
     manifest = _read_manifest(path / "manifest.json")
     vocabulary_path = path / "vocabulary.txt"
@@ -166,6 +253,14 @@ def load_artifact(path: Path) -> LoadedArtifact:
         )
     signature = saved_model.signatures["serve"]
     _validate_signature(signature)
+    model_vocabulary_sha256, model_vocabulary_size = _read_model_metadata(saved_model)
+    if model_vocabulary_sha256 != manifest.vocabulary_sha256:
+        raise ValueError("SavedModel vocabulary checksum mismatch")
+    tokenizer_vocabulary = list(tokenizer.get_vocabulary())
+    tokenizer_vocabulary_size = len(tokenizer_vocabulary)
+    if model_vocabulary_size != tokenizer_vocabulary_size:
+        raise ValueError("SavedModel vocabulary size mismatch")
+    _run_canary(signature, tokenizer, tokenizer_vocabulary)
     return LoadedArtifact(
         manifest=manifest,
         signature=signature,
@@ -203,7 +298,44 @@ def _metric_value(value: object, field: str) -> float:
         or not isfinite(value)
     ):
         raise ValueError(f"{field} metrics value must be finite")
-    return float(value)
+    normalized = float(value)
+    if not 0.0 <= normalized <= 1.0:
+        raise ValueError(f"{field} metrics value must be between 0 and 1")
+    return normalized
+
+
+def _f1(precision: float, recall: float) -> float:
+    if precision + recall == 0.0:
+        return 0.0
+    return 2.0 * precision * recall / (precision + recall)
+
+
+def _validate_metric_consistency(metrics: Metrics) -> None:
+    for sub_type in ("person", "address"):
+        values = metrics.by_subtype[sub_type]
+        if not isclose(
+            values.f1,
+            _f1(values.precision, values.recall),
+            rel_tol=0.0,
+            abs_tol=_METRIC_TOLERANCE,
+        ):
+            raise ValueError(f"{sub_type} F1 is inconsistent")
+    for field in ("precision", "recall", "f1"):
+        expected = (
+            sum(
+                getattr(metrics.by_subtype[sub_type], field)
+                for sub_type in ("person", "address")
+            )
+            / 2.0
+        )
+        actual = getattr(metrics, f"macro_{field}")
+        if not isclose(
+            actual,
+            expected,
+            rel_tol=0.0,
+            abs_tol=_METRIC_TOLERANCE,
+        ):
+            raise ValueError(f"macro {field} is inconsistent")
 
 
 def load_metrics(path: Path) -> Metrics:
@@ -247,13 +379,24 @@ def load_metrics(path: Path) -> Metrics:
         macro_f1=_metric_value(root["macro_f1"], "macro f1"),
         by_subtype=by_subtype,
     )
+    _validate_metric_consistency(metrics)
     gate_metrics(metrics)
     return metrics
+
+
+def _validate_model_card(path: Path) -> None:
+    try:
+        model_card = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError("model card is missing") from error
+    if not model_card.strip() or SYNTHETIC_RESULTS_LIMITATION not in model_card:
+        raise ValueError("model card must contain the synthetic-results limitation")
 
 
 def verify_artifact(path: Path) -> LoadedArtifact:
     loaded = load_artifact(path)
     load_metrics(path / "metrics.json")
+    _validate_model_card(path / "model-card.md")
     return loaded
 
 

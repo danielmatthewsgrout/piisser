@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import tracemalloc
 from collections.abc import Callable
 
 import numpy as np
@@ -43,6 +44,23 @@ LOCAL_VOCABULARY = (
 VOCABULARY_BYTES = ("\n".join(LOCAL_VOCABULARY) + "\n").encode()
 VOCABULARY_SHA256 = hashlib.sha256(VOCABULARY_BYTES).hexdigest()
 Responder = Callable[[np.ndarray, np.ndarray, np.ndarray], object]
+
+
+class OnePieceTokenizer:
+    pad_token_id = 0
+    cls_token_id = 2
+    sep_token_id = 3
+    split = False
+
+    def __init__(self, failure: Exception | None = None) -> None:
+        self.failure = failure
+        self.batch_sizes: list[int] = []
+
+    def __call__(self, values):
+        self.batch_sizes.append(int(values.shape[0]))
+        if self.failure is not None:
+            raise self.failure
+        return [[5] for _ in range(values.shape[0])]
 
 
 class FakeSignature:
@@ -115,6 +133,18 @@ def _strong_logits(tag_ids: np.ndarray) -> np.ndarray:
 def _set_confidence(logits: np.ndarray, row: int, tag_id: int, value: float) -> None:
     logits[row] = np.log((1.0 - value) / (len(TAGS) - 1))
     logits[row, tag_id] = np.log(value)
+
+
+def _internal_traceback_text(error: BaseException) -> str:
+    values: list[str] = []
+    traceback = error.__traceback__
+    while traceback is not None:
+        frame = traceback.tb_frame
+        module_name = str(frame.f_globals.get("__name__", ""))
+        if module_name.startswith("piisser_ml"):
+            values.extend(repr(value) for value in frame.f_locals.values())
+        traceback = traceback.tb_next
+    return "\n".join(values)
 
 
 def _prepared_logits(
@@ -299,6 +329,91 @@ def test_detect_uses_model_batches_of_at_most_32() -> None:
     )
 
 
+def test_detect_does_not_call_materialized_window_builder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(*_: object, **__: object) -> WindowedTokens:
+        raise AssertionError("production inference must stream windows")
+
+    monkeypatch.setattr(
+        inference_module,
+        "build_token_windows",
+        fail,
+        raising=False,
+    )
+    engine = InferenceEngine(_artifact(FakeSignature()), 0.80)
+
+    assert engine.detect(b"Ada") == ()
+
+
+def test_preflight_enforces_unique_wordpiece_budget() -> None:
+    preflight = inference_module._preflight_wordpieces
+    tokenizer = OnePieceTokenizer()
+
+    assert preflight(bytearray(b"...."), tokenizer, 4) == 4
+    with pytest.raises(
+        inference_module.InputComplexityError,
+        match="complexity",
+    ):
+        preflight(bytearray(b"....."), tokenizer, 4)
+
+
+def test_exact_boundary_punctuation_rejected_with_bounded_memory() -> None:
+    tokenizer = OnePieceTokenizer()
+    signature = FakeSignature()
+    engine = InferenceEngine(_artifact(signature, tokenizer), 0.80)
+    text = b"." * 1_048_576
+    error_type = inference_module.InputComplexityError
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(error_type) as raised:
+            engine.detect(text)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 32 * 1_048_576
+    assert signature.inputs == []
+    assert tokenizer.batch_sizes
+    assert max(tokenizer.batch_sizes) <= 256
+    assert raised.value.__context__ is None
+    assert "." * 64 not in _internal_traceback_text(raised.value)
+
+
+def test_tokenizer_failure_raises_sanitized_exception_without_plaintext() -> None:
+    marker = b"PRIVATE Ada"
+    tokenizer = OnePieceTokenizer(RuntimeError("tokenizer failed"))
+    engine = InferenceEngine(_artifact(FakeSignature(), tokenizer), 0.80)
+    error_type = inference_module.InferenceExecutionError
+
+    with pytest.raises(error_type, match="inference failed") as raised:
+        engine.detect(marker)
+
+    assert raised.value.__context__ is None
+    internal_text = _internal_traceback_text(raised.value)
+    assert "PRIVATE" not in internal_text
+    assert "Ada" not in internal_text
+
+
+def test_model_failure_raises_sanitized_exception_without_plaintext() -> None:
+    marker = b"PRIVATE Ada"
+
+    def fail(*_: np.ndarray) -> object:
+        raise RuntimeError("model failed")
+
+    engine = InferenceEngine(_artifact(FakeSignature(responder=fail)), 0.80)
+    error_type = inference_module.InferenceExecutionError
+
+    with pytest.raises(error_type, match="inference failed") as raised:
+        engine.detect(marker)
+
+    assert raised.value.__context__ is None
+    internal_text = _internal_traceback_text(raised.value)
+    assert "PRIVATE" not in internal_text
+    assert "Ada" not in internal_text
+
+
 def test_detect_accepts_exact_supported_ascii_set() -> None:
     text = b"\t\n\r" + bytes(range(0x20, 0x7F))
     engine = InferenceEngine(_artifact(FakeSignature()), 0.80)
@@ -332,11 +447,8 @@ def test_detect_rejects_non_bytes_input() -> None:
 
 
 def test_detect_rejects_missing_model_logits() -> None:
-    signature = FakeSignature(responder=lambda *_: {})
-    engine = InferenceEngine(_artifact(signature), 0.80)
-
     with pytest.raises(ValueError, match="logits"):
-        engine.detect(b"Ada")
+        InferenceEngine._model_probabilities({}, 1)
 
 
 def test_detect_rejects_model_output_with_wrong_shape() -> None:
@@ -352,13 +464,15 @@ def test_detect_rejects_model_output_with_wrong_shape() -> None:
             )
         }
 
-    engine = InferenceEngine(
-        _artifact(FakeSignature(responder=wrong_shape)),
-        0.80,
-    )
-
     with pytest.raises(ValueError, match="shape"):
-        engine.detect(b"Ada")
+        InferenceEngine._model_probabilities(
+            wrong_shape(
+                np.zeros((1, 128), dtype=np.int32),
+                np.zeros((1, 128), dtype=np.int32),
+                np.zeros((1, 128), dtype=np.int32),
+            ),
+            1,
+        )
 
 
 def test_detect_rejects_model_output_with_wrong_dtype() -> None:
@@ -374,13 +488,15 @@ def test_detect_rejects_model_output_with_wrong_dtype() -> None:
             )
         }
 
-    engine = InferenceEngine(
-        _artifact(FakeSignature(responder=wrong_dtype)),
-        0.80,
-    )
-
     with pytest.raises(ValueError, match="float32"):
-        engine.detect(b"Ada")
+        InferenceEngine._model_probabilities(
+            wrong_dtype(
+                np.zeros((1, 128), dtype=np.int32),
+                np.zeros((1, 128), dtype=np.int32),
+                np.zeros((1, 128), dtype=np.int32),
+            ),
+            1,
+        )
 
 
 def test_detect_rejects_unconvertible_model_logits() -> None:
@@ -392,11 +508,8 @@ def test_detect_rejects_unconvertible_model_logits() -> None:
         ) -> np.ndarray:
             raise TypeError("cannot convert")
 
-    signature = FakeSignature(responder=lambda *_: {"logits": BrokenArray()})
-    engine = InferenceEngine(_artifact(signature), 0.80)
-
     with pytest.raises(ValueError, match="malformed"):
-        engine.detect(b"Ada")
+        InferenceEngine._model_probabilities({"logits": BrokenArray()}, 1)
 
 
 @pytest.mark.parametrize("value", (float("nan"), float("inf"), float("-inf")))
@@ -413,13 +526,15 @@ def test_detect_rejects_non_finite_model_output(value: float) -> None:
         logits[0, 0, 0] = value
         return {"logits": logits}
 
-    engine = InferenceEngine(
-        _artifact(FakeSignature(responder=non_finite)),
-        0.80,
-    )
-
     with pytest.raises(ValueError, match="finite"):
-        engine.detect(b"Ada")
+        InferenceEngine._model_probabilities(
+            non_finite(
+                np.zeros((1, 128), dtype=np.int32),
+                np.zeros((1, 128), dtype=np.int32),
+                np.zeros((1, 128), dtype=np.int32),
+            ),
+            1,
+        )
 
 
 def test_detect_rejects_invalid_probabilities(
@@ -437,10 +552,11 @@ def test_detect_rejects_invalid_probabilities(
         "softmax",
         lambda *_args, **_kwargs: InvalidProbabilities(),
     )
-    engine = InferenceEngine(_artifact(FakeSignature()), 0.80)
-
     with pytest.raises(ValueError, match="between 0 and 1"):
-        engine.detect(b"Ada")
+        InferenceEngine._model_probabilities(
+            {"logits": np.zeros((1, 128, len(TAGS)), dtype=np.float32)},
+            1,
+        )
 
 
 @pytest.mark.parametrize(
@@ -454,18 +570,10 @@ def test_detect_rejects_invalid_probabilities(
     ),
 )
 def test_detect_rejects_invalid_decoded_span(
-    monkeypatch: pytest.MonkeyPatch,
     span: DetectedSpan,
 ) -> None:
-    monkeypatch.setattr(
-        inference_module,
-        "decode_token_predictions",
-        lambda *_: (span,),
-    )
-    engine = InferenceEngine(_artifact(FakeSignature()), 0.80)
-
     with pytest.raises(ValueError, match="decoded span"):
-        engine.detect(b"Ada")
+        InferenceEngine._validate_spans((span,), 3)
 
 
 def test_detect_clears_request_and_all_inputs_when_model_raises(
@@ -490,7 +598,10 @@ def test_detect_clears_request_and_all_inputs_when_model_raises(
     signature = FakeSignature(responder=fail)
     engine = InferenceEngine(_artifact(signature), 0.80)
 
-    with pytest.raises(RuntimeError, match="model failed"):
+    with pytest.raises(
+        inference_module.InferenceExecutionError,
+        match="inference failed",
+    ):
         engine.detect(b"Ada")
 
     assert all(

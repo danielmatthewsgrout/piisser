@@ -387,6 +387,23 @@ def test_infer_returns_generic_error_without_echoing_input() -> None:
     assert "PRIVATE" not in response.text
 
 
+def test_infer_maps_input_complexity_to_generic_422() -> None:
+    error_type = app_module.InputComplexityError
+    engine = StubEngine(failure=error_type("PRIVATE request is too complex"))
+
+    response = request_for(
+        engine,
+        "POST",
+        "/infer",
+        content=b"PRIVATE",
+        headers={"content-type": "application/octet-stream"},
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {"error": "input too complex"}
+    assert "PRIVATE" not in response.text
+
+
 def test_infer_returns_metadata_only() -> None:
     marker = b"PRIVATE Ada Lovelace"
     engine = StubEngine((DetectedSpan("person", 8, 20, 0.99),))

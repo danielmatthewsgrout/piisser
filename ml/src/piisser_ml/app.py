@@ -11,7 +11,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from piisser_ml.artifacts import load_artifact
-from piisser_ml.inference import InferenceEngine
+from piisser_ml.inference import InferenceEngine, InputComplexityError
 from piisser_ml.settings import Settings
 
 _CONTENT_TYPE = "application/octet-stream"
@@ -62,6 +62,11 @@ def create_app(engine: InferenceEngine, settings: Settings) -> Starlette:
 
             try:
                 spans = await run_in_threadpool(engine.detect, bytes(content))
+            except InputComplexityError:
+                return JSONResponse(
+                    {"error": "input too complex"},
+                    status_code=422,
+                )
             except Exception:  # noqa: BLE001
                 return JSONResponse(
                     {"error": "inference failed"},

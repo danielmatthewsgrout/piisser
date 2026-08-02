@@ -7,6 +7,8 @@ from piisser_ml.domain import DetectedSpan, Example, LabeledSpan
 from piisser_ml.tokenization import (
     PRESET,
     SEQUENCE_LENGTH,
+    EncodedDataset,
+    TokenByteMapping,
     create_tokenizer,
     decode_token_predictions,
     encode_examples,
@@ -38,6 +40,22 @@ LOCAL_VOCABULARY = (
     ".",
     ",",
 )
+
+
+def decode_tags(
+    tags: tuple[str, ...],
+    confidences: tuple[float, ...],
+    offsets: tuple[tuple[int, int], ...],
+) -> tuple[DetectedSpan, ...]:
+    probabilities = np.empty((len(tags), len(TAGS)), dtype=np.float32)
+    for row, (tag, confidence) in enumerate(zip(tags, confidences, strict=True)):
+        probabilities[row] = (1.0 - confidence) / (len(TAGS) - 1)
+        probabilities[row, TAG_TO_ID[tag]] = confidence
+    mappings = tuple(
+        TokenByteMapping(index, start, end, True)
+        for index, (start, end) in enumerate(offsets)
+    )
+    return decode_token_predictions(probabilities, mappings, threshold=0.80)
 
 
 class RecordingTokenizer:
@@ -243,8 +261,6 @@ def test_encode_examples_assigns_labels_only_to_first_subwords(tokenizer) -> Non
     assert encoded.label_ids[0, 5] == TAG_TO_ID["B-ADDRESS"]
     assert encoded.label_ids[0, 6] == TAG_TO_ID["I-ADDRESS"]
     assert encoded.label_ids[0, 7] == TAG_TO_ID["I-ADDRESS"]
-    assert encoded.max_sequence_tokens == 10
-
     lovelace_mappings = tuple(
         mapping for mapping in encoded.token_to_bytes[0] if mapping.byte_start == 8
     )
@@ -285,6 +301,49 @@ def test_token_labels_round_trip_exact_person_and_address_bytes(tokenizer) -> No
     )
 
 
+def test_decoder_repairs_leading_inside_tag() -> None:
+    assert decode_tags(("I-PERSON",), (0.90,), ((4, 7),)) == (
+        DetectedSpan("person", 4, 7, pytest.approx(0.90)),
+    )
+
+
+def test_decoder_repairs_subtype_changing_inside_tag() -> None:
+    assert decode_tags(
+        ("B-PERSON", "I-ADDRESS"),
+        (0.90, 0.85),
+        ((0, 3), (4, 8)),
+    ) == (
+        DetectedSpan("person", 0, 3, pytest.approx(0.90)),
+        DetectedSpan("address", 4, 8, pytest.approx(0.85)),
+    )
+
+
+def test_decoder_joins_non_contiguous_offsets() -> None:
+    assert decode_tags(
+        ("B-ADDRESS", "I-ADDRESS"),
+        (0.90, 0.90),
+        ((0, 2), (5, 8)),
+    ) == (DetectedSpan("address", 0, 8, pytest.approx(0.90)),)
+
+
+def test_decoder_uses_arithmetic_mean_entity_confidence() -> None:
+    assert decode_tags(
+        ("B-PERSON", "I-PERSON"),
+        (0.90, 0.70),
+        ((0, 3), (4, 7)),
+    ) == (DetectedSpan("person", 0, 7, pytest.approx(0.80)),)
+
+
+def test_decoder_accepts_confidence_exactly_at_threshold() -> None:
+    assert decode_tags(("B-PERSON",), (0.80,), ((0, 3),)) == (
+        DetectedSpan("person", 0, 3, pytest.approx(0.80)),
+    )
+
+
+def test_decoder_rejects_confidence_below_threshold() -> None:
+    assert decode_tags(("B-PERSON",), (0.79,), ((0, 3),)) == ()
+
+
 def test_encode_examples_rejects_overlong_training_example(tokenizer) -> None:
     example = Example("Lovelace Lovelace", ())
 
@@ -305,4 +364,7 @@ def test_encode_examples_supports_empty_input(tokenizer) -> None:
     assert encoded.token_ids.shape == (0, 128)
     assert encoded.label_ids.shape == (0, 128)
     assert encoded.token_to_bytes == ()
-    assert encoded.max_sequence_tokens == 0
+
+
+def test_encoded_dataset_omits_obsolete_sequence_token_state() -> None:
+    assert "max_sequence_tokens" not in EncodedDataset.__dataclass_fields__

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import numpy as np
@@ -120,10 +121,20 @@ def test_seed_configuration_reproduces_initial_weights() -> None:
 
 def test_saved_model_has_named_serve_signature(tmp_path: Path) -> None:
     model_dir = tmp_path / "model"
+    vocabulary_sha256 = "a" * 64
 
-    _export_saved_model(build_model(backbone=tiny_backbone()), model_dir)
+    _export_saved_model(
+        build_model(backbone=tiny_backbone()),
+        model_dir,
+        vocabulary_sha256,
+        32,
+    )
 
     saved_model = tf.saved_model.load(model_dir)
+    assert json.loads(saved_model.artifact_metadata().numpy()) == {
+        "vocabulary_sha256": vocabulary_sha256,
+        "vocabulary_size": 32,
+    }
     assert set(saved_model.signatures) == {"serve"}
     signature = saved_model.signatures["serve"]
     positional, keyword = signature.structured_input_signature

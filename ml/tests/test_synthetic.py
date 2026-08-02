@@ -1,6 +1,7 @@
 from itertools import combinations, pairwise
 from string import ascii_uppercase
 
+import piisser_ml.synthetic as synthetic_module
 from piisser_ml.bio import TAGS
 from piisser_ml.domain import Example, LabeledSpan
 from piisser_ml.synthetic import generate_examples
@@ -9,6 +10,10 @@ from piisser_ml.tokenization import pretokenize_ascii
 SPLITS = ("train", "validation", "test")
 BOUNDARY_CATEGORIES = {"period", "semicolon", "comma", "space", "newline", "eos"}
 UNIT_FORMS = {"Unit", "Suite", "Apartment", "Floor"}
+
+
+def test_synthetic_module_omits_obsolete_example_byte_limit() -> None:
+    assert not hasattr(synthetic_module, "MAX_EXAMPLE_BYTES")
 
 
 def entity_values(examples: tuple[Example, ...]) -> dict[str, set[str]]:

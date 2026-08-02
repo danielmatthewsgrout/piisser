@@ -17,7 +17,7 @@ PRESET = "bert_small_en_uncased"
 SEQUENCE_LENGTH = 128
 TOKEN_OVERLAP = 32
 
-_ASCII_TOKEN = re.compile(rb"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*|[^\s]")
+ASCII_TOKEN_PATTERN = re.compile(rb"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*|[^\s]")
 _SUPPORTED_CONTROLS = frozenset((0x09, 0x0A, 0x0D))
 _TAG_DETAILS: tuple[tuple[str, EntitySubtype] | None, ...] = (
     None,
@@ -73,7 +73,6 @@ class EncodedDataset:
     label_ids: np.ndarray
     sample_weights: np.ndarray
     token_to_bytes: tuple[tuple[TokenByteMapping, ...], ...]
-    max_sequence_tokens: int
 
     def model_inputs(self) -> dict[str, np.ndarray]:
         return {
@@ -128,7 +127,7 @@ def pretokenize_ascii(text: str) -> tuple[AsciiToken, ...]:
             start=match.start(),
             end=match.end(),
         )
-        for match in _ASCII_TOKEN.finditer(encoded)
+        for match in ASCII_TOKEN_PATTERN.finditer(encoded)
     )
     covered = bytearray(len(encoded))
     for token in tokens:
@@ -183,7 +182,7 @@ def _labels_for_tokens(
     return tuple(labels)
 
 
-def _piece_rows(value: Any) -> list[list[int]]:
+def piece_rows(value: Any) -> list[list[int]]:
     if isinstance(value, tf.RaggedTensor):
         rows = value.to_list()
     elif tf.is_tensor(value):
@@ -207,7 +206,7 @@ def _wordpieces_for_tokens(
         grouped_pieces = tokenizer(
             tf.constant([[token.text] for token in batch], dtype=tf.string)
         )
-        rows = _piece_rows(grouped_pieces)
+        rows = piece_rows(grouped_pieces)
         if len(rows) != len(batch):
             raise ValueError("WordPiece grouping did not preserve pretoken count")
         if any(not row for row in rows):
@@ -386,8 +385,6 @@ def encode_examples(
     label_ids = np.zeros(shape, dtype=np.int32)
     sample_weights = np.zeros(shape, dtype=np.float32)
     all_mappings: list[tuple[TokenByteMapping, ...]] = []
-    max_sequence_tokens = 0
-
     for row, (example, tokens, wordpieces) in enumerate(
         zip(items, tokenized_examples, wordpiece_examples, strict=True)
     ):
@@ -423,7 +420,6 @@ def encode_examples(
             cursor += len(pieces)
         token_ids[row, cursor] = int(tokenizer.sep_token_id)
         padding_mask[row, : cursor + 1] = 1
-        max_sequence_tokens = max(max_sequence_tokens, cursor + 1)
         all_mappings.append(tuple(mappings))
 
     return EncodedDataset(
@@ -433,61 +429,73 @@ def encode_examples(
         label_ids=label_ids,
         sample_weights=sample_weights,
         token_to_bytes=tuple(all_mappings),
-        max_sequence_tokens=max_sequence_tokens,
     )
 
 
-def _decode_word_bio(
-    tag_ids: np.ndarray,
-    probabilities: np.ndarray,
-    offsets: tuple[tuple[int, int], ...],
-    threshold: float,
-) -> tuple[DetectedSpan, ...]:
-    detected: list[DetectedSpan] = []
-    current_sub_type: EntitySubtype | None = None
-    current_start = 0
-    current_end = 0
-    confidence_sum = 0.0
-    tag_count = 0
+class TokenPredictionDecoder:
+    def __init__(self, threshold: float) -> None:
+        if (
+            isinstance(threshold, bool)
+            or not isfinite(threshold)
+            or not 0.0 <= threshold <= 1.0
+        ):
+            raise ValueError("confidence threshold must be between 0 and 1")
+        self._threshold = threshold
+        self._detected: list[DetectedSpan] = []
+        self._current_sub_type: EntitySubtype | None = None
+        self._current_start = 0
+        self._current_end = 0
+        self._confidence_sum = 0.0
+        self._tag_count = 0
 
-    def flush() -> None:
-        nonlocal current_sub_type, confidence_sum, tag_count
-        if current_sub_type is not None:
-            confidence = confidence_sum / tag_count
-            if confidence >= threshold:
-                detected.append(
+    def consume(
+        self,
+        probability_row: np.ndarray,
+        start: int,
+        end: int,
+    ) -> None:
+        if probability_row.shape != (len(TAGS),) or not np.all(
+            np.isfinite(probability_row)
+        ):
+            raise ValueError("token probabilities are invalid")
+        tag_id = int(np.argmax(probability_row))
+        details = _TAG_DETAILS[tag_id]
+        if details is None:
+            self._flush()
+            return
+        prefix, sub_type = details
+        if prefix == "B" or self._current_sub_type != sub_type:
+            self._flush()
+            self._current_sub_type = sub_type
+            self._current_start = start
+        self._current_end = end
+        self._confidence_sum += float(probability_row[tag_id])
+        self._tag_count += 1
+
+    def finish(self) -> tuple[DetectedSpan, ...]:
+        self._flush()
+        return tuple(self._detected)
+
+    def _flush(self) -> None:
+        if self._current_sub_type is not None:
+            confidence = self._confidence_sum / self._tag_count
+            if confidence >= self._threshold or np.isclose(
+                confidence,
+                self._threshold,
+                rtol=0.0,
+                atol=1e-6,
+            ):
+                self._detected.append(
                     DetectedSpan(
-                        current_sub_type,
-                        current_start,
-                        current_end,
+                        self._current_sub_type,
+                        self._current_start,
+                        self._current_end,
                         confidence,
                     )
                 )
-        current_sub_type = None
-        confidence_sum = 0.0
-        tag_count = 0
-
-    for raw_tag_id, probability_row, (start, end) in zip(
-        tag_ids,
-        probabilities,
-        offsets,
-        strict=True,
-    ):
-        tag_id = int(raw_tag_id)
-        details = _TAG_DETAILS[tag_id]
-        if details is None:
-            flush()
-            continue
-        prefix, sub_type = details
-        if prefix == "B" or current_sub_type != sub_type:
-            flush()
-            current_sub_type = sub_type
-            current_start = start
-        current_end = end
-        confidence_sum += float(probability_row[tag_id])
-        tag_count += 1
-    flush()
-    return tuple(detected)
+        self._current_sub_type = None
+        self._confidence_sum = 0.0
+        self._tag_count = 0
 
 
 def decode_token_predictions(
@@ -501,13 +509,6 @@ def decode_token_predictions(
         or not np.all(np.isfinite(probabilities))
     ):
         raise ValueError("token probabilities are invalid")
-    if (
-        isinstance(threshold, bool)
-        or not isfinite(threshold)
-        or not 0.0 <= threshold <= 1.0
-    ):
-        raise ValueError("confidence threshold must be between 0 and 1")
-
     first_subwords = tuple(
         mapping for mapping in token_to_bytes if mapping.is_first_subword
     )
@@ -517,13 +518,15 @@ def decode_token_predictions(
     ):
         raise ValueError("token-to-byte mapping is outside the probability array")
     relevant_probabilities = probabilities[list(positions)]
-    tag_ids = np.argmax(relevant_probabilities, axis=-1).astype(np.int32)
-    offsets = tuple(
-        (mapping.byte_start, mapping.byte_end) for mapping in first_subwords
-    )
-    return _decode_word_bio(
-        tag_ids,
+    decoder = TokenPredictionDecoder(threshold)
+    for probability_row, mapping in zip(
         relevant_probabilities,
-        offsets,
-        threshold,
-    )
+        first_subwords,
+        strict=True,
+    ):
+        decoder.consume(
+            probability_row,
+            mapping.byte_start,
+            mapping.byte_end,
+        )
+    return decoder.finish()

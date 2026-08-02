@@ -14,7 +14,11 @@ import tensorflow as tf
 from keras_hub.models import BertTokenizer
 from tensorflow import keras
 
-from piisser_ml.artifacts import LoadedArtifact, load_artifact, load_metrics
+from piisser_ml.artifacts import (
+    SYNTHETIC_RESULTS_LIMITATION,
+    LoadedArtifact,
+    verify_artifact,
+)
 from piisser_ml.bio import TAGS
 from piisser_ml.domain import ArtifactManifest, DetectedSpan, Example, LabeledSpan
 from piisser_ml.metrics import Metrics, calculate_metrics, gate_metrics
@@ -38,10 +42,6 @@ _TEST_EXAMPLES = 400
 _BATCH_SIZE = 32
 _MAX_EPOCHS = 8
 _CONFIDENCE_THRESHOLD = 0.80
-_SYNTHETIC_RESULTS_LIMITATION = (
-    "Evaluation uses synthetic data only; results do not establish performance "
-    "on real-world personal data."
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,8 +66,8 @@ class _TrainingDependencies:
         Metrics,
     ]
     gate_metrics: Callable[[Metrics], None]
-    export_saved_model: Callable[[keras.Model, Path], None]
-    load_artifact: Callable[[Path], LoadedArtifact]
+    export_saved_model: Callable[[keras.Model, Path, str, int], None]
+    verify_artifact: Callable[[Path], LoadedArtifact]
     promote: Callable[[Path, Path], None]
 
 
@@ -113,18 +113,11 @@ def _write_json(path: Path, value: object) -> None:
 def _validate_written_artifact(
     path: Path,
     expected_manifest: ArtifactManifest,
-    artifact_loader: Callable[[Path], LoadedArtifact],
+    artifact_verifier: Callable[[Path], LoadedArtifact],
 ) -> None:
-    loaded = artifact_loader(path)
+    loaded = artifact_verifier(path)
     if loaded.manifest != expected_manifest:
         raise ValueError("written manifest did not validate")
-    load_metrics(path / "metrics.json")
-    try:
-        model_card = (path / "model-card.md").read_text(encoding="utf-8")
-    except OSError as error:
-        raise ValueError("model card is missing") from error
-    if not model_card.strip() or _SYNTHETIC_RESULTS_LIMITATION not in model_card:
-        raise ValueError("model card must contain the synthetic-results limitation")
 
 
 def _model_card(manifest: ArtifactManifest, metrics: Metrics) -> str:
@@ -148,7 +141,7 @@ def _model_card(manifest: ArtifactManifest, metrics: Metrics) -> str:
         "Metrics require exact subtype, start, and end matches. Predictions use "
         f"a {_CONFIDENCE_THRESHOLD:.2f} confidence threshold.\n\n"
         "## Limitations\n\n"
-        f"{_SYNTHETIC_RESULTS_LIMITATION}\n"
+        f"{SYNTHETIC_RESULTS_LIMITATION}\n"
     )
 
 
@@ -158,12 +151,17 @@ def _write_artifact(
     tokenizer: BertTokenizer,
     manifest: ArtifactManifest,
     metrics: Metrics,
-    exporter: Callable[[keras.Model, Path], None],
+    exporter: Callable[[keras.Model, Path, str, int], None],
 ) -> None:
     vocabulary = tokenizer_vocabulary_bytes(tokenizer)
     if hashlib.sha256(vocabulary).hexdigest() != manifest.vocabulary_sha256:
         raise ValueError("manifest vocabulary checksum does not match tokenizer")
-    exporter(model, path / "model")
+    exporter(
+        model,
+        path / "model",
+        manifest.vocabulary_sha256,
+        len(tokenizer.get_vocabulary()),
+    )
     (path / "vocabulary.txt").write_bytes(vocabulary)
     _write_json(path / "manifest.json", asdict(manifest))
     _write_json(path / "metrics.json", asdict(metrics))
@@ -183,7 +181,7 @@ _DEPENDENCIES = _TrainingDependencies(
     calculate_metrics=calculate_metrics,
     gate_metrics=gate_metrics,
     export_saved_model=_export_saved_model,
-    load_artifact=load_artifact,
+    verify_artifact=verify_artifact,
     promote=os.replace,
 )
 
@@ -283,7 +281,7 @@ def train_and_export(output_dir: Path, seed: int) -> ArtifactManifest:
         _validate_written_artifact(
             temporary_dir,
             manifest,
-            dependencies.load_artifact,
+            dependencies.verify_artifact,
         )
         dependencies.promote(temporary_dir, output_dir)
     except BaseException:

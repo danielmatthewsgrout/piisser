@@ -12,10 +12,12 @@ import tensorflow as tf
 from keras_hub.models import BertBackbone, BertTokenizer
 from tensorflow import keras
 
+import piisser_ml.artifacts as artifacts_module
 from piisser_ml import training
-from piisser_ml.artifacts import load_artifact
+from piisser_ml.artifacts import load_artifact, load_metrics, verify_artifact
 from piisser_ml.bio import TAGS
 from piisser_ml.domain import ArtifactManifest, Example
+from piisser_ml.inference import InferenceEngine
 from piisser_ml.metrics import EntityMetrics, Metrics
 from piisser_ml.model import _export_saved_model, build_model
 from piisser_ml.tokenization import (
@@ -90,10 +92,12 @@ def write_validation_files(
 def validate_written_artifact(path: Path) -> None:
     manifest = artifact_manifest()
 
-    def loader(_: Path) -> SimpleNamespace:
+    def verifier(artifact_path: Path) -> SimpleNamespace:
+        load_metrics(artifact_path / "metrics.json")
+        artifacts_module._validate_model_card(artifact_path / "model-card.md")
         return SimpleNamespace(manifest=manifest)
 
-    training._validate_written_artifact(path, manifest, loader)
+    training._validate_written_artifact(path, manifest, verifier)
 
 
 @pytest.mark.parametrize(
@@ -250,6 +254,7 @@ class _Recorder:
         self.tokenizers: list[object] = []
         self.thresholds: list[float] = []
         self.events: list[str] = []
+        self.export_metadata: list[tuple[str, int]] = []
         self.promotions: list[tuple[Path, Path]] = []
 
 
@@ -299,7 +304,6 @@ def training_dependencies(
             label_ids=np.zeros(shape, dtype=np.int32),
             sample_weights=np.ones(shape, dtype=np.float32),
             token_to_bytes=tuple((TokenByteMapping(1, 0, 1, True),) for _ in examples),
-            max_sequence_tokens=3,
         )
         recorder.encoded.append(result)
         return result
@@ -323,11 +327,17 @@ def training_dependencies(
         if gate_error is not None:
             raise gate_error
 
-    def export(model_to_export: object, path: Path) -> None:
+    def export(
+        model_to_export: object,
+        path: Path,
+        vocabulary_sha256: str,
+        vocabulary_size: int,
+    ) -> None:
         recorder.events.append("export")
+        recorder.export_metadata.append((vocabulary_sha256, vocabulary_size))
         path.mkdir()
 
-    def load(path: Path) -> SimpleNamespace:
+    def verify(path: Path) -> SimpleNamespace:
         recorder.events.append("validate")
         if load_error is not None:
             raise load_error
@@ -348,7 +358,7 @@ def training_dependencies(
         calculate_metrics=calculate,
         gate_metrics=gate,
         export_saved_model=export,
-        load_artifact=load,
+        verify_artifact=verify,
         promote=promote,
     )
 
@@ -398,6 +408,7 @@ def test_train_and_export_orchestrates_bounded_pipeline(
     assert recorder.thresholds == [0.80]
     assert recorder.events.index("gate") < recorder.events.index("export")
     assert recorder.events.index("validate") < recorder.events.index("promote")
+    assert recorder.export_metadata == [(VOCABULARY_SHA256, len(LOCAL_VOCABULARY))]
     source, destination = recorder.promotions[0]
     assert source.parent == output_dir.parent
     assert destination == output_dir
@@ -489,16 +500,82 @@ def test_real_exporter_writer_and_loader_pair_without_preset_fetch(
         passing_metrics(),
         _export_saved_model,
     )
-    loaded = load_artifact(artifact_dir)
+    loaded = verify_artifact(artifact_dir)
     encoded = encode_examples((Example("Meet Ada.", ()),), loaded.tokenizer)
     outputs = loaded.signature(
         **{name: tf.constant(value) for name, value in encoded.model_inputs().items()}
     )
+    detected = InferenceEngine(loaded, 0.80).detect(b"Meet Ada.")
 
     assert (artifact_dir / "vocabulary.txt").read_bytes() == VOCABULARY_BYTES
     assert loaded.manifest == manifest
     assert outputs["logits"].shape == (1, 128, len(TAGS))
     assert outputs["logits"].dtype == tf.float32
+    assert isinstance(detected, tuple)
+
+
+def test_real_exporter_rejects_reordered_vocabulary_binding(
+    tmp_path: Path,
+) -> None:
+    tokenizer = create_tokenizer(vocabulary=LOCAL_VOCABULARY)
+    backbone = BertBackbone(
+        vocabulary_size=len(LOCAL_VOCABULARY),
+        num_layers=1,
+        num_heads=2,
+        hidden_dim=8,
+        intermediate_dim=16,
+        max_sequence_length=128,
+    )
+    artifact_dir = tmp_path / "artifact"
+    artifact_dir.mkdir()
+    training._write_artifact(
+        artifact_dir,
+        build_model(backbone=backbone),
+        tokenizer,
+        artifact_manifest(),
+        passing_metrics(),
+        _export_saved_model,
+    )
+    reordered = list(LOCAL_VOCABULARY)
+    reordered[5], reordered[6] = reordered[6], reordered[5]
+    vocabulary = ("\n".join(reordered) + "\n").encode()
+    (artifact_dir / "vocabulary.txt").write_bytes(vocabulary)
+    manifest = json.loads((artifact_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest["vocabulary_sha256"] = hashlib.sha256(vocabulary).hexdigest()
+    (artifact_dir / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="checksum"):
+        load_artifact(artifact_dir)
+
+
+def test_real_exporter_canary_rejects_short_embedding_range(
+    tmp_path: Path,
+) -> None:
+    tokenizer = create_tokenizer(vocabulary=LOCAL_VOCABULARY)
+    backbone = BertBackbone(
+        vocabulary_size=len(LOCAL_VOCABULARY) - 1,
+        num_layers=1,
+        num_heads=2,
+        hidden_dim=8,
+        intermediate_dim=16,
+        max_sequence_length=128,
+    )
+    artifact_dir = tmp_path / "artifact"
+    artifact_dir.mkdir()
+    training._write_artifact(
+        artifact_dir,
+        build_model(backbone=backbone),
+        tokenizer,
+        artifact_manifest(),
+        passing_metrics(),
+        _export_saved_model,
+    )
+
+    with pytest.raises(ValueError, match="canary"):
+        load_artifact(artifact_dir)
 
 
 def test_training_main_uses_documented_defaults(

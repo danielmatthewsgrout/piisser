@@ -1,27 +1,326 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Generator
+from dataclasses import dataclass
 from math import isfinite
+from typing import Any
 
 import numpy as np
 import tensorflow as tf
 
 from piisser_ml.artifacts import LoadedArtifact
-from piisser_ml.bio import TAGS
 from piisser_ml.domain import DetectedSpan
+from piisser_ml.model_output import (
+    probabilities_from_outputs,
+    validate_probabilities,
+)
 from piisser_ml.tokenization import (
+    ASCII_TOKEN_PATTERN,
     SEQUENCE_LENGTH,
-    TokenByteMapping,
-    WindowedTokens,
-    build_token_windows,
-    decode_token_predictions,
-    merge_token_probabilities,
+    TokenPredictionDecoder,
+    piece_rows,
 )
 
 _DEFAULT_MAX_INPUT_BYTES = 1_048_576
+_MAX_UNIQUE_WORDPIECES = 262_144
+_TOKENIZER_BATCH_SIZE = 256
 _MODEL_BATCH_SIZE = 32
 _SUPPORTED_CONTROLS = frozenset((0x09, 0x0A, 0x0D))
 _SUPPORTED_SUBTYPES = frozenset(("person", "address"))
+
+
+class InputComplexityError(ValueError):
+    pass
+
+
+class InferenceExecutionError(RuntimeError):
+    pass
+
+
+@dataclass(slots=True)
+class _StreamingToken:
+    global_index: int
+    byte_start: int
+    byte_end: int
+    piece_ids: list[int]
+
+    def clear(self) -> None:
+        for index in range(len(self.piece_ids)):
+            self.piece_ids[index] = 0
+        self.piece_ids.clear()
+
+
+@dataclass(frozen=True, slots=True)
+class _StreamingMapping:
+    token_position: int
+    global_index: int
+    byte_start: int
+    byte_end: int
+
+
+@dataclass(slots=True)
+class _StreamingWindow:
+    token_ids: list[int]
+    padding_mask: list[int]
+    mappings: list[_StreamingMapping]
+
+    def clear(self) -> None:
+        for values in (self.token_ids, self.padding_mask):
+            for index in range(len(values)):
+                values[index] = 0
+            values.clear()
+        self.mappings.clear()
+
+
+@dataclass(slots=True)
+class _ProbabilityTotal:
+    values: np.ndarray
+    count: int
+    byte_start: int
+    byte_end: int
+
+
+def _iter_wordpieces(
+    text: bytearray,
+    tokenizer: Any,
+    batch_size: int = _TOKENIZER_BATCH_SIZE,
+) -> Generator[_StreamingToken]:
+    matches = iter(ASCII_TOKEN_PATTERN.finditer(text))
+    global_index = 0
+    rows: list[list[int]] = []
+    try:
+        while True:
+            offsets: list[tuple[int, int]] = []
+            for _ in range(batch_size):
+                try:
+                    match = next(matches)
+                except StopIteration:
+                    break
+                offsets.append((match.start(), match.end()))
+            if not offsets:
+                return
+
+            texts: list[str] = []
+            token_values: tf.Tensor | None = None
+            grouped_pieces: object | None = None
+            rows = []
+            try:
+                texts.extend(text[start:end].decode("ascii") for start, end in offsets)
+                token_values = tf.constant(
+                    [[value] for value in texts],
+                    dtype=tf.string,
+                )
+                grouped_pieces = tokenizer(token_values)
+                rows = piece_rows(grouped_pieces)
+            finally:
+                token_values = None
+                grouped_pieces = None
+                for index in range(len(texts)):
+                    texts[index] = ""
+                texts.clear()
+
+            if len(rows) != len(offsets):
+                raise ValueError("WordPiece grouping did not preserve pretoken count")
+            if any(not row for row in rows):
+                raise ValueError("a pretoken produced no WordPiece tokens")
+            for (start, end), row in zip(offsets, rows, strict=True):
+                yield _StreamingToken(
+                    global_index=global_index,
+                    byte_start=start,
+                    byte_end=end,
+                    piece_ids=list(row),
+                )
+                global_index += 1
+            for row in rows:
+                row.clear()
+            rows.clear()
+    finally:
+        for row in rows:
+            row.clear()
+        rows.clear()
+
+
+def _preflight_wordpieces(
+    text: bytearray,
+    tokenizer: Any,
+    budget: int = _MAX_UNIQUE_WORDPIECES,
+) -> int:
+    stream = _iter_wordpieces(text, tokenizer)
+    count = 0
+    try:
+        for token in stream:
+            count += len(token.piece_ids)
+            token.clear()
+            if count > budget:
+                raise InputComplexityError("input complexity limit exceeded")
+    finally:
+        stream.close()
+    return count
+
+
+def _stream_windows(
+    text: bytearray,
+    tokenizer: Any,
+    sequence_length: int,
+    token_overlap: int,
+) -> Generator[_StreamingWindow]:
+    content_capacity = sequence_length - 2
+    source = _iter_wordpieces(text, tokenizer)
+    carry: list[_StreamingToken] = []
+    active: list[_StreamingToken] = []
+    pending: _StreamingToken | None = None
+    try:
+        while True:
+            active = carry
+            carry = []
+            content_count = sum(len(token.piece_ids) for token in active)
+            exhausted = False
+            while True:
+                if pending is None:
+                    try:
+                        token = next(source)
+                    except StopIteration:
+                        exhausted = True
+                        break
+                else:
+                    token = pending
+                    pending = None
+                piece_count = len(token.piece_ids)
+                if piece_count > content_capacity:
+                    token.clear()
+                    raise ValueError("a pretoken exceeds the model window capacity")
+                if content_count + piece_count > content_capacity:
+                    pending = token
+                    break
+                active.append(token)
+                content_count += piece_count
+
+            if not active:
+                if exhausted:
+                    break
+                raise ValueError("a pretoken exceeds the model window capacity")
+
+            content_ids: list[int] = []
+            mappings: list[_StreamingMapping] = []
+            token_position = 1
+            for token in active:
+                mappings.append(
+                    _StreamingMapping(
+                        token_position=token_position,
+                        global_index=token.global_index,
+                        byte_start=token.byte_start,
+                        byte_end=token.byte_end,
+                    )
+                )
+                content_ids.extend(token.piece_ids)
+                token_position += len(token.piece_ids)
+
+            if not exhausted:
+                if pending is None:
+                    raise ValueError("streaming window did not retain lookahead")
+                overlap_budget = min(
+                    token_overlap,
+                    content_capacity - len(pending.piece_ids),
+                )
+                overlap_count = 0
+                overlap_start = len(active)
+                while overlap_start > 0:
+                    candidate_count = len(active[overlap_start - 1].piece_ids)
+                    if overlap_count + candidate_count > overlap_budget:
+                        break
+                    overlap_start -= 1
+                    overlap_count += candidate_count
+                carry = active[overlap_start:]
+            else:
+                overlap_start = len(active)
+
+            occupied = len(content_ids) + 2
+            padding = sequence_length - occupied
+            window = _StreamingWindow(
+                token_ids=[
+                    int(tokenizer.cls_token_id),
+                    *content_ids,
+                    int(tokenizer.sep_token_id),
+                    *(int(tokenizer.pad_token_id) for _ in range(padding)),
+                ],
+                padding_mask=[1] * occupied + [0] * padding,
+                mappings=mappings,
+            )
+            for token in active[:overlap_start]:
+                token.clear()
+            active = []
+            yield window
+            if exhausted:
+                break
+    finally:
+        for token in active:
+            token.clear()
+        for token in carry:
+            token.clear()
+        if pending is not None:
+            pending.clear()
+        source.close()
+
+
+class _ProbabilityMerger:
+    def __init__(self, decoder: TokenPredictionDecoder) -> None:
+        self._decoder = decoder
+        self._totals: dict[int, _ProbabilityTotal] = {}
+        self._next_index = 0
+
+    def consume(
+        self,
+        window: _StreamingWindow,
+        probabilities: np.ndarray,
+    ) -> None:
+        if not window.mappings:
+            raise ValueError("streaming window has no token mappings")
+        self._finalize_until(window.mappings[0].global_index)
+        for mapping in window.mappings:
+            values = probabilities[mapping.token_position]
+            total = self._totals.get(mapping.global_index)
+            if total is None:
+                self._totals[mapping.global_index] = _ProbabilityTotal(
+                    values=values.copy(),
+                    count=1,
+                    byte_start=mapping.byte_start,
+                    byte_end=mapping.byte_end,
+                )
+                continue
+            if (
+                total.byte_start != mapping.byte_start
+                or total.byte_end != mapping.byte_end
+            ):
+                raise ValueError("overlap token offsets do not match")
+            total.values += values
+            total.count += 1
+
+    def finish(self) -> tuple[DetectedSpan, ...]:
+        if self._totals:
+            self._finalize_until(max(self._totals) + 1)
+        return self._decoder.finish()
+
+    def clear(self) -> None:
+        for total in self._totals.values():
+            total.values.fill(0)
+        self._totals.clear()
+
+    def _finalize_until(self, boundary: int) -> None:
+        while self._next_index < boundary:
+            try:
+                total = self._totals.pop(self._next_index)
+            except KeyError as error:
+                raise ValueError(
+                    "token probabilities have incomplete coverage"
+                ) from error
+            total.values /= total.count
+            self._decoder.consume(
+                total.values,
+                total.byte_start,
+                total.byte_end,
+            )
+            total.values.fill(0)
+            self._next_index += 1
 
 
 class InferenceEngine:
@@ -55,142 +354,123 @@ class InferenceEngine:
     def detect(self, text: bytes) -> tuple[DetectedSpan, ...]:
         if not isinstance(text, bytes):
             raise TypeError("inference input must be bytes")
-        if len(text) > self._max_input_bytes:
+        text_length = len(text)
+        if text_length > self._max_input_bytes:
             limit = (
                 "1 MiB"
                 if self._max_input_bytes == _DEFAULT_MAX_INPUT_BYTES
                 else f"{self._max_input_bytes} byte"
             )
+            del text
             raise ValueError(f"inference input exceeds {limit} input limit")
 
         text_copy = bytearray(text)
-        try:
-            self._validate_ascii(text_copy)
-            if not text_copy:
-                return ()
-
-            encoded = build_token_windows(
-                text_copy.decode("ascii"),
-                self._artifact.tokenizer,
-                sequence_length=self._artifact.manifest.sequence_length,
-                token_overlap=self._artifact.manifest.token_overlap,
-            )
-            if not encoded.windows:
-                return ()
-
-            window_probabilities = self._infer_windows(encoded)
-            probabilities = merge_token_probabilities(
-                encoded,
-                window_probabilities,
-            )
-            self._validate_probabilities(probabilities)
-            mappings = tuple(
-                TokenByteMapping(
-                    token_position=index,
-                    byte_start=token.start,
-                    byte_end=token.end,
-                    is_first_subword=True,
-                )
-                for index, token in enumerate(encoded.original_tokens)
-            )
-            spans = decode_token_predictions(
-                probabilities,
-                mappings,
-                self._threshold,
-            )
-            return self._validate_spans(spans, len(text_copy))
-        finally:
-            text_copy[:] = bytes(len(text_copy))
-
-    @staticmethod
-    def _validate_ascii(text: bytearray) -> None:
+        del text
         if any(
             value not in _SUPPORTED_CONTROLS and not 0x20 <= value <= 0x7E
-            for value in text
+            for value in text_copy
         ):
+            text_copy[:] = bytes(text_length)
             raise ValueError("input contains an unsupported ASCII byte")
+        if not text_copy:
+            text_copy[:] = bytes(text_length)
+            return ()
 
-    def _infer_windows(
+        complexity_failure = False
+        execution_failure = False
+        spans: tuple[DetectedSpan, ...] = ()
+        try:
+            _preflight_wordpieces(
+                text_copy,
+                self._artifact.tokenizer,
+            )
+            spans = self._infer_stream(text_copy)
+            spans = self._validate_spans(spans, text_length)
+        except InputComplexityError as error:
+            error.__traceback__ = None
+            complexity_failure = True
+        except Exception as error:  # noqa: BLE001
+            error.__traceback__ = None
+            execution_failure = True
+        finally:
+            text_copy[:] = bytes(text_length)
+
+        if complexity_failure:
+            raise InputComplexityError("input complexity limit exceeded") from None
+        if execution_failure:
+            raise InferenceExecutionError("inference failed") from None
+        return spans
+
+    def _infer_stream(self, text: bytearray) -> tuple[DetectedSpan, ...]:
+        windows = _stream_windows(
+            text,
+            self._artifact.tokenizer,
+            self._artifact.manifest.sequence_length,
+            self._artifact.manifest.token_overlap,
+        )
+        batch: list[_StreamingWindow] = []
+        merger = _ProbabilityMerger(TokenPredictionDecoder(self._threshold))
+        try:
+            for window in windows:
+                batch.append(window)
+                if len(batch) == _MODEL_BATCH_SIZE:
+                    self._infer_batch(batch, merger)
+                    batch.clear()
+            if batch:
+                self._infer_batch(batch, merger)
+                batch.clear()
+            return merger.finish()
+        finally:
+            windows.close()
+            for window in batch:
+                window.clear()
+            batch.clear()
+            merger.clear()
+
+    def _infer_batch(
         self,
-        encoded: WindowedTokens,
-    ) -> tuple[np.ndarray, ...]:
-        probabilities: list[np.ndarray] = []
-        for batch_start in range(
-            0,
-            len(encoded.windows),
-            _MODEL_BATCH_SIZE,
-        ):
-            batch_windows = encoded.windows[
-                batch_start : batch_start + _MODEL_BATCH_SIZE
-            ]
-            shape = (len(batch_windows), SEQUENCE_LENGTH)
-            token_ids = np.zeros(shape, dtype=np.int32)
-            segment_ids = np.zeros(shape, dtype=np.int32)
-            padding_mask = np.zeros(shape, dtype=np.int32)
-            try:
-                for row, window in enumerate(batch_windows):
-                    token_ids[row] = window.token_ids
-                    segment_ids[row] = window.segment_ids
-                    padding_mask[row] = window.padding_mask
-                outputs = self._artifact.signature(
-                    token_ids=token_ids,
-                    segment_ids=segment_ids,
-                    padding_mask=padding_mask,
-                )
-                batch_probabilities = self._model_probabilities(
-                    outputs,
-                    len(batch_windows),
-                )
-                probabilities.extend(
-                    batch_probabilities[row].copy() for row in range(len(batch_windows))
-                )
-            finally:
-                token_ids.fill(0)
-                segment_ids.fill(0)
-                padding_mask.fill(0)
-        return tuple(probabilities)
+        windows: list[_StreamingWindow],
+        merger: _ProbabilityMerger,
+    ) -> None:
+        shape = (len(windows), SEQUENCE_LENGTH)
+        token_ids = np.zeros(shape, dtype=np.int32)
+        segment_ids = np.zeros(shape, dtype=np.int32)
+        padding_mask = np.zeros(shape, dtype=np.int32)
+        batch_probabilities: np.ndarray | None = None
+        try:
+            for row, window in enumerate(windows):
+                token_ids[row] = window.token_ids
+                padding_mask[row] = window.padding_mask
+            outputs = self._artifact.signature(
+                token_ids=token_ids,
+                segment_ids=segment_ids,
+                padding_mask=padding_mask,
+            )
+            batch_probabilities = self._model_probabilities(
+                outputs,
+                len(windows),
+            )
+            for row, window in enumerate(windows):
+                merger.consume(window, batch_probabilities[row])
+        finally:
+            if batch_probabilities is not None:
+                batch_probabilities.fill(0)
+            token_ids.fill(0)
+            segment_ids.fill(0)
+            padding_mask.fill(0)
+            for window in windows:
+                window.clear()
 
     @staticmethod
     def _model_probabilities(
         outputs: object,
         batch_size: int,
     ) -> np.ndarray:
-        if not isinstance(outputs, Mapping) or set(outputs) != {"logits"}:
-            raise ValueError("model output must contain exactly logits")
-
-        try:
-            logits = np.asarray(outputs["logits"])
-        except (TypeError, ValueError) as error:
-            raise ValueError("model logits are malformed") from error
-        expected_shape = (batch_size, SEQUENCE_LENGTH, len(TAGS))
-        if logits.shape != expected_shape:
-            raise ValueError("model logits have an invalid shape")
-        if logits.dtype != np.float32:
-            raise ValueError("model logits must use float32")
-        if not np.all(np.isfinite(logits)):
-            raise ValueError("model logits must be finite")
-
-        probabilities = tf.nn.softmax(logits, axis=-1).numpy()
-        InferenceEngine._validate_probabilities(probabilities)
-        return probabilities
+        return probabilities_from_outputs(outputs, batch_size)
 
     @staticmethod
     def _validate_probabilities(probabilities: np.ndarray) -> None:
-        if probabilities.ndim not in (2, 3):
-            raise ValueError("model probabilities have an invalid shape")
-        if probabilities.shape[-1] != len(TAGS):
-            raise ValueError("model probabilities have an invalid shape")
-        if not np.all(np.isfinite(probabilities)):
-            raise ValueError("model probabilities must be finite")
-        if np.any(probabilities < 0.0) or np.any(probabilities > 1.0):
-            raise ValueError("model probabilities must be between 0 and 1")
-        if not np.allclose(
-            probabilities.sum(axis=-1),
-            1.0,
-            rtol=1e-5,
-            atol=1e-6,
-        ):
-            raise ValueError("model probabilities must sum to 1")
+        validate_probabilities(probabilities)
 
     @staticmethod
     def _validate_spans(

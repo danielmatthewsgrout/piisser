@@ -18,8 +18,6 @@ ExampleKind = Literal[
     "mixed_negative",
 ]
 
-MAX_EXAMPLE_BYTES = 512
-
 _EXAMPLE_KINDS: tuple[ExampleKind, ...] = (
     "person_only",
     "address_only",
