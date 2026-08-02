@@ -1,0 +1,130 @@
+package httpapi
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/getkin/kin-openapi/openapi3"
+)
+
+func TestOpenAPIDocument(t *testing.T) {
+	loader := openapi3.NewLoader()
+	doc, err := loader.LoadFromData(openAPIJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := doc.Validate(context.Background()); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	if doc.OpenAPI != "3.1.0" && !strings.HasPrefix(doc.OpenAPI, "3.1") {
+		t.Fatalf("openapi version %q", doc.OpenAPI)
+	}
+
+	find := doc.Paths.Find("/api/v1/find/ascii")
+	if find == nil || find.Post == nil {
+		t.Fatal("missing POST /api/v1/find/ascii")
+	}
+	post := find.Post
+	if post.RequestBody == nil || post.RequestBody.Value == nil {
+		t.Fatal("missing request body")
+	}
+	content := post.RequestBody.Value.Content.Get("multipart/form-data")
+	if content == nil || content.Schema == nil || content.Schema.Value == nil {
+		t.Fatal("missing multipart schema")
+	}
+	props := content.Schema.Value.Properties
+	if props["input"] == nil {
+		t.Fatal("missing input field")
+	}
+
+	ok := post.Responses.Status(200)
+	if ok == nil || ok.Value == nil {
+		t.Fatal("missing 200 response")
+	}
+	jsonContent := ok.Value.Content.Get("application/json")
+	if jsonContent == nil || jsonContent.Schema == nil || jsonContent.Schema.Value == nil {
+		t.Fatal("missing 200 json schema")
+	}
+	respProps := jsonContent.Schema.Value.Properties
+	for _, name := range []string{"input_hash", "bytes_processed", "elapsed_time_ms", "detected_entities"} {
+		if respProps[name] == nil {
+			t.Fatalf("missing response field %s", name)
+		}
+	}
+
+	entitySchema := respProps["detected_entities"].Value.Items.Value
+	subType := entitySchema.Properties["sub_type"]
+	if subType == nil || subType.Value == nil {
+		t.Fatal("missing sub_type")
+	}
+	enums := map[string]bool{}
+	for _, v := range subType.Value.Enum {
+		enums[v.(string)] = true
+	}
+	for _, want := range []string{"person", "address", "email", "phone", "ip_address", "payment_card", "api_secret"} {
+		if !enums[want] {
+			t.Fatalf("missing subtype enum %s", want)
+		}
+	}
+
+	startDesc := entitySchema.Properties["start"].Value.Description
+	endDesc := entitySchema.Properties["end"].Value.Description
+	if !strings.Contains(strings.ToLower(startDesc+endDesc), "half-open") {
+		t.Fatalf("expected half-open offset description, got %q %q", startDesc, endDesc)
+	}
+
+	hashDesc := respProps["input_hash"].Value.Description + entitySchema.Properties["entity_hash"].Value.Description
+	if !strings.Contains(strings.ToLower(hashDesc), "hmac") {
+		t.Fatalf("expected HMAC wording in hash descriptions: %q", hashDesc)
+	}
+
+	for _, code := range []string{"400", "413", "415", "422", "429", "502", "503", "504"} {
+		if post.Responses.Status(statusCode(code)) == nil {
+			t.Fatalf("missing status %s", code)
+		}
+	}
+
+	if doc.Paths.Find("/api/v1/openapi.json") == nil {
+		t.Fatal("missing openapi path")
+	}
+	if doc.Paths.Find("/api/v1/docs") == nil && doc.Paths.Find("/api/v1/docs/") == nil {
+		t.Fatal("missing docs path")
+	}
+	if doc.Paths.Find("/health/live") == nil {
+		t.Fatal("missing live path")
+	}
+	if doc.Paths.Find("/health/ready") == nil {
+		t.Fatal("missing ready path")
+	}
+
+	raw := string(openAPIJSON)
+	for _, leak := range []string{"ssn", "password", "secret_key", "4111", "@gmail.com", "555-01"} {
+		if strings.Contains(strings.ToLower(raw), leak) {
+			t.Fatalf("openapi example looks like personal data: %q", leak)
+		}
+	}
+}
+
+func statusCode(code string) int {
+	switch code {
+	case "400":
+		return 400
+	case "413":
+		return 413
+	case "415":
+		return 415
+	case "422":
+		return 422
+	case "429":
+		return 429
+	case "502":
+		return 502
+	case "503":
+		return 503
+	case "504":
+		return 504
+	default:
+		return 0
+	}
+}
