@@ -28,10 +28,13 @@ for the full data-handling boundary.
 - Python 3.13 and [uv](https://docs.astral.sh/uv/)
 - Docker with Compose
 - Helm 4 (for chart checks and cluster installs)
+- [Git LFS](https://git-lfs.com/) (release model weights under `ml/artifacts/model/`)
 
 ## Setup
 
 ```bash
+git lfs install
+git lfs pull
 cd ml && uv sync
 cd ../api && go mod download
 ```
