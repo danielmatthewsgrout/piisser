@@ -1,5 +1,24 @@
 # High Level Design
 
+## Objective
+
+Provide an API for applications to send data to be checked for sensitive and personal information.  The API will respond with the locations of the sensistive data, not the data itself.
+
+The system must be secure.  No input can be saved on file system or cache.  Data must only exist in memory as long as needed to perform operations.
+
+## Technology
+
+Deployment: Docker, K8s, Openshift
+API Service: Golang
+Model: Tensorflow
+Training: Python
+
+## Safety
+
+* Rate limits
+* Size limit on input per endpoint type - e.g. text
+* Approach is minimal lifespan of data - it must be purged as soon as it is no longer needed.  No persistence.
+
 ## Detection
 
 Two Phase:
@@ -16,6 +35,10 @@ Two Phase:
 ```
 
 ## API
+
+### Sagger Docs
+
+/api/v1/docs
 
 ## Request
 
