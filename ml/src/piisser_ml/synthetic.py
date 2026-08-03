@@ -11,17 +11,40 @@ Split = Literal["train", "validation", "test"]
 _SPLITS: tuple[Split, ...] = ("train", "validation", "test")
 _SPLIT_SEEDS: dict[Split, int] = {"train": 11, "validation": 29, "test": 47}
 _POOL_SIZE = 256
+_MAX_POOL_ATTEMPTS = _POOL_SIZE * 100
 _FORMATTER = Formatter()
-_TEMPLATE_FAMILIES = (
-    "Ticket {id_token}: caller {person} at {email} reported outage from {ip_address}.",
-    "Invoice for {person}\nShip to {address}\nCard {payment_card}\nDOB {date_of_birth}",
-    "Subject: KYC for {username}\nPassport {passport}; licence {drivers_license}; IBAN {iban}",
-    "Support note: phone {phone}; profile {url}",
-    "KYC log: SSN {ssn}, address {address}, and account {username}.",
-    "Ticket {id_token}: {person} confirmed phone {phone} and email {email}.",
-    "Invoice log: card {payment_card} belongs to {person} at {address}.",
-    "KYC review: passport {passport}; DOB {date_of_birth}; IP {ip_address}.",
-)
+_TEMPLATE_FAMILIES: dict[Split, tuple[str, ...]] = {
+    "train": (
+        "Orchard incident {id_token}: reporting party {person} used {email} from {ip_address}.",
+        "Orchard billing\nRecipient {person}\nDelivery {address}\nPayment {payment_card}\nBirth date {date_of_birth}",
+        "Orchard identity file for {username}\nTravel document {passport}; driving permit {drivers_license}; bank reference {iban}",
+        "Orchard helpdesk entry: callback {phone}; account page {url}",
+        "Orchard verification: social number {ssn}, residence {address}, login {username}.",
+        "Orchard case {id_token}: {person} confirmed callback {phone} plus mailbox {email}.",
+        "Orchard receipt: payment {payment_card} is registered to {person} at {address}.",
+        "Orchard compliance review: travel document {passport}; birth date {date_of_birth}; network {ip_address}.",
+    ),
+    "validation": (
+        "Harbor alert {id_token}: submitting customer {person} supplied {email} via {ip_address}.",
+        "Harbor statement\nCustomer {person}\nDestination {address}\nCharge account {payment_card}\nRecorded birth {date_of_birth}",
+        "Harbor screening record for {username}\nBorder credential {passport}; motor credential {drivers_license}; transfer account {iban}",
+        "Harbor service memo: return number {phone}; public profile {url}",
+        "Harbor screening: tax reference {ssn}, listed location {address}, handle {username}.",
+        "Harbor request {id_token}: {person} verified return number {phone} alongside {email}.",
+        "Harbor ledger: charge account {payment_card} is assigned to {person} at {address}.",
+        "Harbor document check: border credential {passport}; recorded birth {date_of_birth}; source host {ip_address}.",
+    ),
+    "test": (
+        "Summit notice {id_token}: named contact {person} registered {email} through {ip_address}.",
+        "Summit account\nHolder {person}\nMailing point {address}\nSettlement card {payment_card}\nDeclared birthday {date_of_birth}",
+        "Summit audit packet for {username}\nNational pass {passport}; road credential {drivers_license}; remittance code {iban}",
+        "Summit assistance log: contact line {phone}; website listing {url}",
+        "Summit audit: identity number {ssn}, service address {address}, user label {username}.",
+        "Summit follow-up {id_token}: {person} acknowledged contact line {phone} with {email}.",
+        "Summit transaction entry: settlement card {payment_card} belongs to {person} at {address}.",
+        "Summit credential audit: national pass {passport}; declared birthday {date_of_birth}; client host {ip_address}.",
+    ),
+}
 _SPLIT_WORDING: dict[Split, str] = {
     "train": "Orchard",
     "validation": "Harbor",
@@ -39,7 +62,12 @@ def _is_supported_ascii(text: str) -> bool:
 def _token_separated(value: str, sub_type: EntitySubtype) -> str:
     if sub_type == "date_of_birth":
         return value.replace("-", "/")
-    if sub_type in {"payment_card", "ssn", "drivers_license"}:
+    if sub_type == "payment_card":
+        compact = "".join(character for character in value if character.isalnum())
+        return " ".join(
+            compact[index : index + 4] for index in range(0, len(compact), 4)
+        )
+    if sub_type in {"ssn", "drivers_license"}:
         return value.replace("-", " ")
     if sub_type == "passport":
         return f"{value[:2]} {value[2:]}"
@@ -94,7 +122,9 @@ def _build_pools() -> dict[Split, dict[EntitySubtype, tuple[str, ...]]]:
             fake = Faker("en_US")
             fake.seed_instance(_SPLIT_SEEDS[split] + sub_type_index)
             values: list[str] = []
-            while len(values) < _POOL_SIZE:
+            attempts = 0
+            while len(values) < _POOL_SIZE and attempts < _MAX_POOL_ATTEMPTS:
+                attempts += 1
                 value = _token_separated(
                     _provider(fake, sub_type, len(values)),
                     sub_type,
@@ -106,6 +136,11 @@ def _build_pools() -> dict[Split, dict[EntitySubtype, tuple[str, ...]]]:
                 ):
                     values.append(value)
                     seen[sub_type].add(value)
+            if len(values) != _POOL_SIZE:
+                raise RuntimeError(
+                    f"could not build unique ASCII pool for {split}/{sub_type} "
+                    f"after {_MAX_POOL_ATTEMPTS} attempts"
+                )
             pools[split][sub_type] = tuple(values)
     return pools
 
@@ -155,27 +190,34 @@ def _free_prose(
 ) -> Example:
     text = " ".join(fake.sentences(nb=random.randint(1, 3)))
     sub_types = random.sample(ENTITY_SUBTYPES, random.randint(1, 4))
-    positions = sorted(random.sample(range(len(text) + 1), len(sub_types)))
+    words = text.split()
+    positions = sorted(random.sample(range(len(words) + 1), len(sub_types)))
     separators = (". ", "; ", ", ", " ", "\n")
     parts: list[str] = []
     spans: list[LabeledSpan] = []
-    cursor = 0
     offset = 0
-    for sub_type, position in zip(sub_types, positions, strict=True):
-        literal = text[cursor:position]
-        parts.append(literal)
-        offset += len(literal.encode("ascii"))
-        value = next(values[sub_type])
-        separator = random.choice(separators)
-        parts.extend((separator, value))
-        offset += len(separator.encode("ascii"))
-        start = offset
-        offset += len(value.encode("ascii"))
-        spans.append(
-            LabeledSpan(sub_type, start, start + len(value.encode("ascii")))
-        )
-        cursor = position
-    parts.append(text[cursor:])
+    insertions = dict(zip(positions, sub_types, strict=True))
+    for position in range(len(words) + 1):
+        if position in insertions:
+            if parts:
+                separator = random.choice(separators)
+                parts.append(separator)
+                offset += len(separator.encode("ascii"))
+            value = next(values[insertions[position]])
+            start = offset
+            parts.append(value)
+            offset += len(value.encode("ascii"))
+            spans.append(LabeledSpan(insertions[position], start, offset))
+            if position < len(words):
+                separator = random.choice(separators)
+                parts.append(separator)
+                offset += len(separator.encode("ascii"))
+        if position < len(words):
+            parts.append(words[position])
+            offset += len(words[position].encode("ascii"))
+            if position + 1 < len(words) and position + 1 not in insertions:
+                parts.append(" ")
+                offset += 1
     return Example("".join(parts), tuple(spans))
 
 
@@ -210,7 +252,7 @@ def generate_examples(split: Split, count: int, seed: int) -> tuple[Example, ...
         ("single", "template", "prose", "negative"),
         random,
     )
-    templates = _shuffled_cycle(_TEMPLATE_FAMILIES, Random(seed + 101))
+    templates = _shuffled_cycle(_TEMPLATE_FAMILIES[split], Random(seed + 101))
     sub_types = _shuffled_cycle(ENTITY_SUBTYPES, Random(seed + 151))
     negatives = _shuffled_cycle(_negative_pool(split), Random(seed + 201))
     examples: list[Example] = []

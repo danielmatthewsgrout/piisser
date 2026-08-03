@@ -1,11 +1,24 @@
 from itertools import combinations
+from collections import namedtuple
+import re
 
 from piisser_ml.bio import TAGS
 from piisser_ml.domain import ENTITY_SUBTYPES, Example
+from piisser_ml import synthetic
 from piisser_ml.synthetic import generate_examples
-from piisser_ml.tokenization import pretokenize_ascii
 
 SPLITS = ("train", "validation", "test")
+AsciiToken = namedtuple("AsciiToken", ("start", "end"))
+ASCII_TOKEN_PATTERN = re.compile(
+    rb"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*|[^\s]"
+)
+
+
+def pretokenize_ascii(text: str) -> tuple[AsciiToken, ...]:
+    return tuple(
+        AsciiToken(match.start(), match.end())
+        for match in ASCII_TOKEN_PATTERN.finditer(text.encode("ascii"))
+    )
 
 
 def entity_values(examples: tuple[Example, ...]) -> dict[str, set[str]]:
@@ -47,6 +60,12 @@ def test_splits_do_not_share_generated_text() -> None:
         assert texts[left].isdisjoint(texts[right])
 
 
+def test_template_boilerplate_is_partitioned_by_split() -> None:
+    templates_by_split = synthetic._TEMPLATE_FAMILIES
+    for left, right in combinations(SPLITS, 2):
+        assert set(templates_by_split[left]).isdisjoint(templates_by_split[right])
+
+
 def test_generated_text_is_supported_ascii() -> None:
     for example in generate_examples("train", 400, 4):
         assert all(
@@ -62,6 +81,15 @@ def test_generated_spans_are_valid_and_non_overlapping() -> None:
             assert 0 <= span.start < span.end <= len(example.text)
             assert span.start >= previous_end
             previous_end = span.end
+
+
+def test_free_prose_entities_have_token_boundaries() -> None:
+    for example in generate_examples("validation", 800, 29):
+        for span in example.spans:
+            before = example.text[span.start - 1 : span.start]
+            after = example.text[span.end : span.end + 1]
+            assert not before or before.isspace() or before in ".,;:!?()"
+            assert not after or after.isspace() or after in ".,;:!?()"
 
 
 def test_generation_represents_every_bio_tag() -> None:
@@ -87,7 +115,7 @@ def test_includes_template_and_free_prose_shapes() -> None:
     assert any(
         marker in text
         for text in texts
-        for marker in ("Ticket", "Invoice", "Subject:", "KYC", "log:")
+        for marker in ("Orchard incident", "Orchard billing", "Orchard identity")
     )
     assert any("\n" in text for text in texts)
     assert any(len(example.spans) >= 3 for example in examples)
