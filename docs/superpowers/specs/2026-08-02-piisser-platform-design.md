@@ -23,13 +23,25 @@ The initial entity set is:
 | --- | --- | --- |
 | `pii` | `person` | TensorFlow model |
 | `pii` | `address` | TensorFlow model |
-| `pii` | `email` | Regular expression |
-| `pii` | `phone` | Regular expression |
-| `pii` | `ip_address` | Regular expression and parser validation |
-| `pii` | `payment_card` | Regular expression and Luhn validation |
+| `pii` | `email` | TensorFlow model and regular expression |
+| `pii` | `phone` | TensorFlow model and regular expression |
+| `pii` | `ip_address` | TensorFlow model and regular expression with parser validation |
+| `pii` | `payment_card` | TensorFlow model and regular expression with Luhn validation |
+| `pii` | `ssn` | TensorFlow model |
+| `pii` | `date_of_birth` | TensorFlow model |
+| `pii` | `passport` | TensorFlow model |
+| `pii` | `drivers_license` | TensorFlow model |
+| `pii` | `iban` | TensorFlow model |
+| `pii` | `username` | TensorFlow model |
+| `pii` | `url` | TensorFlow model |
 | `secret` | `api_secret` | Regular expression |
 
-The model handles person names and postal addresses because their structure is less deterministic. Regex rules handle entities with stable syntax.
+The model emits all thirteen PII subtypes. Regex rules remain a second detection
+path for `email`, `phone`, `ip_address`, `payment_card`, and `api_secret`; a
+validated regex span wins when it overlaps a model span. `api_secret` remains
+regex-only and is not a model label. The kitchen-sink model taxonomy, synthetic
+generation design, and artifact migration are defined in
+[the Faker kitchen-sink PII detection design](2026-08-03-faker-kitchen-sink-pii-design.md).
 
 The first release does not support Unicode, documents, images, authentication, user-provided training data, distributed rate limits, or storing and redacting submitted text. It does not claim real-world model accuracy from synthetic evaluation results.
 
@@ -94,6 +106,12 @@ Defaults:
 The input-size, rate, burst, timeout, and confidence values are configurable at startup.
 
 Forwarding headers are ignored unless the direct peer belongs to an explicitly configured trusted-proxy CIDR. Rate limits are in memory and apply per replica. A cluster-wide quota belongs at the ingress layer.
+
+### Image ingest
+
+`POST /api/v1/find/image` accepts supported images and runs English Tesseract OCR
+before the existing detection pipeline. Its request and deployment design is
+defined in [the image find OCR design](2026-08-03-find-image-ocr-design.md).
 
 ### Response
 
@@ -192,21 +210,29 @@ The loader rejects unknown fields, unknown validators, invalid type and subtype 
 
 ### Model
 
-The TensorFlow model is a character-level bidirectional LSTM with a dense BIO tag head. Its labels are:
+The TensorFlow model is a fine-tuned BERT Small token classifier
+(`keras-hub` preset `bert_small_en_uncased`) with a dense 27-tag BIO head: `O`
+plus `B-` and `I-` labels for each of the thirteen PII subtypes in the entity
+table. It does not label `api_secret`.
 
-- `O`
-- `B-PERSON`
-- `I-PERSON`
-- `B-ADDRESS`
-- `I-ADDRESS`
+Training uses the preset tokenizer. The release artifact ships an offline
+`vocabulary.txt` so inference never downloads a tokenizer or model at runtime.
+Inference tokenizes ASCII input into overlapping windows of 128 WordPiece tokens
+with 32-token overlap, runs the SavedModel, maps token tags back to byte spans,
+repairs invalid BIO transitions, and emits any model-labelled PII subtype.
+Artifact manifests use `schema_version: 3`.
 
-Character labels remove tokenizer offset ambiguity for ASCII input. Inference divides input into 512-byte windows with 128-byte overlap. It combines per-character probabilities from overlapping windows, selects the highest-confidence label for each character, repairs invalid BIO transitions, and converts labels to spans.
-
-The release artifact is small enough to ship in the inference image and runs on CPU. The runtime never downloads a model.
+The checked-in release artifact runs on CPU inside the inference image. An earlier
+character-level BiLSTM candidate failed the synthetic release gates; BERT Small is
+the shipped architecture.
 
 ### Synthetic generator
 
-The generator creates ASCII-only examples from deterministic seeds. It combines locale-neutral prose, person-name pools, several international address shapes, punctuation variants, multiline text, and hard negatives that resemble entities.
+The generator creates ASCII-only examples from deterministic seeds using Faker
+`en_US` pools. It fills document templates and splices PII values into free
+prose, with punctuation variants, multiline text, and hard negatives that
+resemble entities. Split-specific pools and template partitions reduce direct
+leakage between training, validation, and test splits.
 
 Training, validation, and test splits use separate value pools and template partitions. This reduces direct leakage between splits. Generation feeds `tf.data` in memory and does not write example text to disk.
 
@@ -228,7 +254,7 @@ The held-out synthetic test set must meet all of these conditions:
 
 Metrics use exact span and subtype matches. Fixed seeds make failures reproducible.
 
-These numbers show that the pipeline can learn its synthetic task. They do not measure performance on real names and addresses. The model card states this plainly.
+These numbers show that the pipeline can learn its synthetic task. They do not measure performance on real PII. The model card states this plainly.
 
 ## Data handling and security
 
@@ -314,7 +340,7 @@ The first release is ready when:
 
 1. A clean checkout can train and evaluate the demo model with one documented command.
 2. A clean checkout can build both images without downloading a model at runtime.
-3. Docker Compose serves the documented endpoint and all seven initial subtypes.
+3. Docker Compose serves the documented endpoint and all fourteen initial subtypes.
 4. The API returns only metadata, byte spans, and keyed digests.
 5. Size, rate, concurrency, and inference deadlines are enforced.
 6. Tests show that request content is not written to temporary files or emitted in logs.

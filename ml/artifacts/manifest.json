@@ -1,0 +1,15 @@
+{
+  "preset": "bert_small_en_uncased",
+  "schema_version": 2,
+  "sequence_length": 128,
+  "tags": [
+    "O",
+    "B-PERSON",
+    "I-PERSON",
+    "B-ADDRESS",
+    "I-ADDRESS"
+  ],
+  "token_overlap": 32,
+  "training_seed": 20260802,
+  "vocabulary_sha256": "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3"
+}
