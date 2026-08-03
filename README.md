@@ -148,6 +148,11 @@ to that path. Rotating the key changes subsequent `input_hash` and `entity_hash`
 
 ## API
 
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/v1/find/ascii` | Detect PII/secrets in ASCII text (byte offsets) |
+| `POST /api/v1/find/image` | OCR an image, then detect PII/secrets (image boxes) |
+
 Swagger UI: `/api/v1/docs`. OpenAPI document: `/api/v1/openapi.json`.
 
 ### `POST /api/v1/find/ascii`
@@ -163,6 +168,25 @@ Swagger UI: `/api/v1/docs`. OpenAPI document: `/api/v1/openapi.json`.
 | Entity order | Sorted by `start`, then `end`, then `sub_type` |
 | Digests | Lowercase 64-character HMAC-SHA-256 hex (`input_hash`, `entity_hash`) |
 
+Example response:
+
+```json
+{
+  "input_hash": "9fc40c9c0dfcae81d89d8f23f56ca240d8f284920887d087822aa623f5608bdf",
+  "bytes_processed": 24,
+  "elapsed_time_ms": 12,
+  "detected_entities": [
+    {
+      "type": "pii",
+      "sub_type": "email",
+      "start": 8,
+      "end": 24,
+      "entity_hash": "c61a5cf20f65f4fcff145d3f6db9d51a9d72f0548e747609d863f31ef9212954"
+    }
+  ]
+}
+```
+
 ### `POST /api/v1/find/image`
 
 | Item | Value |
@@ -177,6 +201,25 @@ Swagger UI: `/api/v1/docs`. OpenAPI document: `/api/v1/openapi.json`.
 | Privacy | Never returns OCR plaintext or matched entity values |
 
 Entities without overlapping OCR word boxes are omitted from the image response.
+There are no `start`/`end` fields on image entities; location is the `box` only.
+
+Example response:
+
+```json
+{
+  "ocr_hash": "9fc40c9c0dfcae81d89d8f23f56ca240d8f284920887d087822aa623f5608bdf",
+  "bytes_processed": 24,
+  "elapsed_time_ms": 45,
+  "detected_entities": [
+    {
+      "type": "pii",
+      "sub_type": "email",
+      "entity_hash": "c61a5cf20f65f4fcff145d3f6db9d51a9d72f0548e747609d863f31ef9212954",
+      "box": { "x": 10, "y": 20, "width": 120, "height": 18 }
+    }
+  ]
+}
+```
 
 ### Errors
 
