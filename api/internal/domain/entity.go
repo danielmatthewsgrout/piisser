@@ -55,3 +55,24 @@ type Response struct {
 	ElapsedTimeMs    int64            `json:"elapsed_time_ms"`
 	DetectedEntities []DetectedEntity `json:"detected_entities"`
 }
+
+type Box struct {
+	X      int `json:"x"`
+	Y      int `json:"y"`
+	Width  int `json:"width"`
+	Height int `json:"height"`
+}
+
+type ImageDetectedEntity struct {
+	Type       EntityType `json:"type"`
+	SubType    SubType    `json:"sub_type"`
+	EntityHash string     `json:"entity_hash"`
+	Box        Box        `json:"box"`
+}
+
+type ImageResponse struct {
+	OCRHash          string                `json:"ocr_hash"`
+	BytesProcessed   int                   `json:"bytes_processed"`
+	ElapsedTimeMs    int64                 `json:"elapsed_time_ms"`
+	DetectedEntities []ImageDetectedEntity `json:"detected_entities"`
+}
