@@ -107,6 +107,12 @@ The input-size, rate, burst, timeout, and confidence values are configurable at 
 
 Forwarding headers are ignored unless the direct peer belongs to an explicitly configured trusted-proxy CIDR. Rate limits are in memory and apply per replica. A cluster-wide quota belongs at the ingress layer.
 
+### Image ingest
+
+`POST /api/v1/find/image` accepts supported images and runs English Tesseract OCR
+before the existing detection pipeline. Its request and deployment design is
+defined in [the image find OCR design](2026-08-03-find-image-ocr-design.md).
+
 ### Response
 
 Offsets are zero-based, half-open byte ranges. ASCII makes byte and character offsets identical. Entities are sorted by `start`, then `end`, then `sub_type`.

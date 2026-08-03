@@ -1,0 +1,42 @@
+[
+  {
+    "name": "email",
+    "type": "pii",
+    "sub_type": "email",
+    "pattern": "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}",
+    "priority": 50,
+    "validator": "none"
+  },
+  {
+    "name": "phone",
+    "type": "pii",
+    "sub_type": "phone",
+    "pattern": "\\+?[0-9](?:[0-9]|[-.()]|\\s){7,18}[0-9]",
+    "priority": 30,
+    "validator": "none"
+  },
+  {
+    "name": "ip_address",
+    "type": "pii",
+    "sub_type": "ip_address",
+    "pattern": "(?:(?:[0-9]{1,3}\\.){3}[0-9]{1,3}|(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})",
+    "priority": 60,
+    "validator": "ip"
+  },
+  {
+    "name": "payment_card",
+    "type": "pii",
+    "sub_type": "payment_card",
+    "pattern": "(?:\\d[ -]*?){13,19}",
+    "priority": 80,
+    "validator": "luhn"
+  },
+  {
+    "name": "api_secret",
+    "type": "secret",
+    "sub_type": "api_secret",
+    "pattern": "(?:AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36})",
+    "priority": 90,
+    "validator": "none"
+  }
+]
