@@ -22,3 +22,21 @@ func TestParseTSVBuildsTextAndSpans(t *testing.T) {
 		t.Fatalf("token1 %#v", result.Tokens[1])
 	}
 }
+
+func TestParseTSVSkipsWordsWithNegativeOneConfidence(t *testing.T) {
+	tsv := `level	page_num	block_num	par_num	line_num	word_num	left	top	width	height	conf	text
+5	1	1	1	1	1	10	20	40	12	-1	ignored
+5	1	1	1	1	2	55	20	70	12	96	Lovelace
+`
+
+	result, err := ParseTSV([]byte(tsv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(result.Text) != "Lovelace" {
+		t.Fatalf("text %q", result.Text)
+	}
+	if len(result.Tokens) != 1 {
+		t.Fatalf("tokens %#v", result.Tokens)
+	}
+}

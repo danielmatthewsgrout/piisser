@@ -49,6 +49,13 @@ func ParseTSV(tsv []byte) (Result, error) {
 		if level != 5 || fields[textColumn] == "" {
 			continue
 		}
+		confidence, err := strconv.Atoi(fields[confidenceColumn])
+		if err != nil {
+			return Result{}, ErrInvalidTSV
+		}
+		if confidence == -1 {
+			continue
+		}
 
 		line, err := strconv.Atoi(fields[lineColumn])
 		if err != nil {
