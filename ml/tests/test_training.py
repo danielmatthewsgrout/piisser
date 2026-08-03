@@ -118,15 +118,14 @@ def validate_written_artifact(path: Path) -> None:
         {
             **metrics_data(),
             "by_subtype": {
+                **metrics_data()["by_subtype"],
                 "person": {"precision": 0.95, "recall": 0.95},
-                "address": {"precision": 0.95, "recall": 0.95, "f1": 0.95},
             },
         },
         {
             **metrics_data(),
             "by_subtype": {
-                "person": {"precision": 0.95, "recall": 0.95, "f1": 0.95},
-                "address": {"precision": 0.95, "recall": 0.95, "f1": 0.95},
+                **metrics_data()["by_subtype"],
                 "other": {"precision": 0.95, "recall": 0.95, "f1": 0.95},
             },
         },
@@ -146,9 +145,10 @@ def test_written_artifact_rejects_corrupt_metrics_schema(
 def test_written_artifact_rejects_non_finite_metrics(tmp_path: Path) -> None:
     artifact_dir = tmp_path / "artifact"
     metrics = metrics_data()
-    metrics["by_subtype"] = {
-        "person": {"precision": 0.95, "recall": 0.95, "f1": float("nan")},
-        "address": {"precision": 0.95, "recall": 0.95, "f1": 0.95},
+    metrics["by_subtype"]["person"] = {
+        "precision": 0.95,
+        "recall": 0.95,
+        "f1": float("nan"),
     }
     write_validation_files(artifact_dir, metrics)
 
@@ -161,18 +161,16 @@ def test_written_artifact_rejects_duplicate_metrics_fields(
 ) -> None:
     artifact_dir = tmp_path / "artifact"
     write_validation_files(artifact_dir, metrics_data())
+    by_subtype = json.dumps(metrics_data()["by_subtype"], indent=4)
     (artifact_dir / "metrics.json").write_text(
-        """
-{
+        f"""
+{{
   "macro_precision": 0.95,
   "macro_precision": 0.96,
   "macro_recall": 0.95,
   "macro_f1": 0.95,
-  "by_subtype": {
-    "person": {"precision": 0.95, "recall": 0.95, "f1": 0.95},
-    "address": {"precision": 0.95, "recall": 0.95, "f1": 0.95}
-  }
-}
+  "by_subtype": {by_subtype}
+}}
 """,
         encoding="utf-8",
     )
@@ -378,9 +376,9 @@ def test_train_and_export_orchestrates_bounded_pipeline(
 
     assert recorder.configured_seeds == [seed]
     assert recorder.generated == [
-        ("train", 2_000, seed),
-        ("validation", 400, seed + 1),
-        ("test", 400, seed + 2),
+        ("train", 8_000, seed),
+        ("validation", 1_600, seed + 1),
+        ("test", 1_600, seed + 2),
     ]
     assert len(recorder.tokenizers) == 1
     assert len(recorder.encoded) == 3
@@ -415,11 +413,16 @@ def test_train_and_export_orchestrates_bounded_pipeline(
     assert not source.exists()
     assert output_dir.is_dir()
     assert (output_dir / "vocabulary.txt").read_bytes() == VOCABULARY_BYTES
-    assert SYNTHETIC_RESULTS_LIMITATION in (output_dir / "model-card.md").read_text(
-        encoding="utf-8"
-    )
-    assert "BERT Small" in (output_dir / "model-card.md").read_text(encoding="utf-8")
+    model_card = (output_dir / "model-card.md").read_text(encoding="utf-8")
+    assert SYNTHETIC_RESULTS_LIMITATION in model_card
+    assert "kitchen-sink PII detection" in model_card
+    for sub_type in ENTITY_SUBTYPES:
+        label = sub_type.replace("_", " ").title()
+        assert f"{label} precision:" in model_card
+        assert f"{label} recall:" in model_card
     assert manifest == artifact_manifest(seed)
+    assert manifest.tags == TAGS
+    assert len(TAGS) == 27
 
 
 def test_train_and_export_gates_before_creating_output(

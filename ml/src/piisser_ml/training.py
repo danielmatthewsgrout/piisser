@@ -42,9 +42,9 @@ from piisser_ml.tokenization import (
     tokenizer_vocabulary_bytes,
 )
 
-_TRAINING_EXAMPLES = 2_000
-_VALIDATION_EXAMPLES = 400
-_TEST_EXAMPLES = 400
+_TRAINING_EXAMPLES = 8_000
+_VALIDATION_EXAMPLES = 1_600
+_TEST_EXAMPLES = 1_600
 _BATCH_SIZE = 32
 _MAX_EPOCHS = 8
 _CONFIDENCE_THRESHOLD = 0.80
@@ -136,7 +136,7 @@ def _model_card(manifest: ArtifactManifest, metrics: Metrics) -> str:
     )
     return (
         "# PiiSSer ML Model Card\n\n"
-        "BERT Small token classifier for exact-span PII detection.\n\n"
+        "BERT Small token classifier for exact-span kitchen-sink PII detection.\n\n"
         "## Training\n\n"
         f"- Seed: {manifest.training_seed}\n"
         f"- Training examples: {_TRAINING_EXAMPLES}\n"
