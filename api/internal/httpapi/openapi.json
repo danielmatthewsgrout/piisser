@@ -1,0 +1,309 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "PiiSSER API",
+    "version": "1.0.0",
+    "description": "Detect personal information and secrets in bounded ASCII text. Matched values are never returned."
+  },
+  "paths": {
+    "/api/v1/find/ascii": {
+      "post": {
+        "summary": "Find PII and secrets in ASCII input",
+        "operationId": "findAscii",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["input"],
+                "properties": {
+                  "input": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "Exactly one multipart part named input. Part content types text/plain and application/octet-stream are accepted; an omitted part content type is also accepted."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Detection completed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DetectionResponse"
+                },
+                "examples": {
+                  "sample": {
+                    "value": {
+                      "input_hash": "9fc40c9c0dfcae81d89d8f23f56ca240d8f284920887d087822aa623f5608bdf",
+                      "bytes_processed": 24,
+                      "elapsed_time_ms": 12,
+                      "detected_entities": [
+                        {
+                          "type": "pii",
+                          "sub_type": "email",
+                          "start": 6,
+                          "end": 18,
+                          "entity_hash": "c61a5cf20f65f4fcff145d3f6db9d51a9d72f0548e747609d863f31ef9212954"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing, empty, extra, or malformed multipart input",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Input or complete multipart body exceeds configured limits",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported request or part media type",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Input contains bytes outside the accepted ASCII set",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate or concurrency limit exceeded",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Inference returned an invalid response",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Inference unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Inference exceeded its deadline",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "summary": "OpenAPI document",
+        "operationId": "getOpenAPI",
+        "responses": {
+          "200": {
+            "description": "Embedded OpenAPI 3.1 document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/docs": {
+      "get": {
+        "summary": "Swagger UI redirect",
+        "operationId": "getDocsRedirect",
+        "responses": {
+          "301": {
+            "description": "Redirects to /api/v1/docs/"
+          }
+        }
+      }
+    },
+    "/api/v1/docs/": {
+      "get": {
+        "summary": "Swagger UI",
+        "operationId": "getDocs",
+        "responses": {
+          "200": {
+            "description": "Embedded Swagger UI"
+          }
+        }
+      }
+    },
+    "/health/live": {
+      "get": {
+        "summary": "Liveness probe",
+        "operationId": "getLive",
+        "responses": {
+          "200": {
+            "description": "Process is alive"
+          }
+        }
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "summary": "Readiness probe",
+        "operationId": "getReady",
+        "responses": {
+          "200": {
+            "description": "Inference dependency is ready"
+          },
+          "503": {
+            "description": "Inference dependency is not ready",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "DetectionResponse": {
+        "type": "object",
+        "required": [
+          "input_hash",
+          "bytes_processed",
+          "elapsed_time_ms",
+          "detected_entities"
+        ],
+        "properties": {
+          "input_hash": {
+            "type": "string",
+            "description": "Lowercase HMAC-SHA-256 digest of the full input bytes."
+          },
+          "bytes_processed": {
+            "type": "integer",
+            "description": "Number of input bytes processed."
+          },
+          "elapsed_time_ms": {
+            "type": "integer",
+            "description": "Elapsed processing time in milliseconds before response encoding."
+          },
+          "detected_entities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DetectedEntity"
+            }
+          }
+        }
+      },
+      "DetectedEntity": {
+        "type": "object",
+        "required": ["type", "sub_type", "start", "end", "entity_hash"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["pii", "secret"]
+          },
+          "sub_type": {
+            "type": "string",
+            "enum": [
+              "person",
+              "address",
+              "email",
+              "phone",
+              "ip_address",
+              "payment_card",
+              "ssn",
+              "date_of_birth",
+              "passport",
+              "drivers_license",
+              "iban",
+              "username",
+              "url",
+              "api_secret"
+            ]
+          },
+          "start": {
+            "type": "integer",
+            "description": "Zero-based half-open byte offset where the entity starts."
+          },
+          "end": {
+            "type": "integer",
+            "description": "Zero-based half-open byte offset where the entity ends."
+          },
+          "entity_hash": {
+            "type": "string",
+            "description": "Lowercase HMAC-SHA-256 digest of the entity bytes. Matched values are never returned."
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "required": ["type", "title", "status", "detail"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "detail": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}
