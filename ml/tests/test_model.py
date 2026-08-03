@@ -105,7 +105,7 @@ def test_model_trains_on_a_tiny_in_memory_batch() -> None:
 
     assert np.isfinite(history.history["loss"][0])
     assert np.isfinite(history.history["accuracy"][0])
-    assert model(inputs, training=False).shape == (2, 128, 5)
+    assert model(inputs, training=False).shape == (2, 128, len(TAGS))
 
 
 def test_seed_configuration_reproduces_initial_weights() -> None:
@@ -146,7 +146,7 @@ def test_saved_model_has_named_serve_signature(tmp_path: Path) -> None:
     )
     assert set(signature.structured_outputs) == {"logits"}
     assert signature.structured_outputs["logits"].shape == tf.TensorShape(
-        (None, 128, 5)
+        (None, 128, len(TAGS))
     )
     inputs = tiny_inputs()
     outputs = signature(
@@ -154,5 +154,5 @@ def test_saved_model_has_named_serve_signature(tmp_path: Path) -> None:
         segment_ids=tf.constant(inputs["segment_ids"]),
         padding_mask=tf.constant(inputs["padding_mask"]),
     )
-    assert outputs["logits"].shape == (2, 128, 5)
+    assert outputs["logits"].shape == (2, 128, len(TAGS))
     assert outputs["logits"].dtype == tf.float32

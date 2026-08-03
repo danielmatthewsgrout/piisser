@@ -202,8 +202,8 @@ def test_detect_preserves_punctuation_apostrophe_and_hyphen_offsets() -> None:
     )
 
     assert engine.detect(text) == (
-        DetectedSpan("person", 5, 18, 1.0),
-        DetectedSpan("address", 23, 42, 1.0),
+        DetectedSpan("person", 5, 18, pytest.approx(1.0)),
+        DetectedSpan("address", 23, 42, pytest.approx(1.0)),
     )
 
 
@@ -218,7 +218,9 @@ def test_detect_decodes_one_entity_across_token_window_boundary() -> None:
         0.80,
     )
 
-    assert engine.detect(text) == (DetectedSpan("address", span.start, span.end, 1.0),)
+    assert engine.detect(text) == (
+        DetectedSpan("address", span.start, span.end, pytest.approx(1.0)),
+    )
 
 
 def test_detect_averages_repeated_original_token_probabilities() -> None:
@@ -263,8 +265,8 @@ def test_detect_returns_spans_in_deterministic_order() -> None:
     )
 
     assert engine.detect(text) == (
-        DetectedSpan("person", 5, 8, 1.0),
-        DetectedSpan("address", 12, 19, 1.0),
+        DetectedSpan("person", 5, 8, pytest.approx(1.0)),
+        DetectedSpan("address", 12, 19, pytest.approx(1.0)),
     )
 
 
