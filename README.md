@@ -5,8 +5,22 @@ returns byte ranges for personal information and secrets. It never returns match
 
 Each deployment runs two containers: a Go API gateway on port 8080 and a private
 TensorFlow sidecar bound to loopback (`127.0.0.1:8091`). Regex rules and a
-fine-tuned BERT Small model detect seven subtypes: `person`, `address`, `email`,
-`phone`, `ip_address`, `payment_card`, and `api_secret`.
+fine-tuned BERT Small model detect personal information and secrets.
+
+**Model PII subtypes:** `person`, `address`, `email`, `phone`, `ip_address`,
+`payment_card`, `ssn`, `date_of_birth`, `passport`, `drivers_license`, `iban`,
+`username`, and `url`.
+
+**Regex also covers:** `email`, `phone`, `ip_address`, `payment_card`, and
+`api_secret` (`type: secret`). Validated regex spans win on overlap with the
+model. See
+[docs/superpowers/specs/2026-08-03-faker-kitchen-sink-pii-design.md](docs/superpowers/specs/2026-08-03-faker-kitchen-sink-pii-design.md).
+
+The gateway also accepts images at `POST /api/v1/find/image` (PNG, JPEG, WebP):
+English Tesseract OCR runs in-process, then the same detection pipeline runs on
+the OCR text. Responses use image-space boxes and digests — never OCR plaintext
+or matched values. See
+[docs/superpowers/specs/2026-08-03-find-image-ocr-design.md](docs/superpowers/specs/2026-08-03-find-image-ocr-design.md).
 
 ## Data handling
 
@@ -66,13 +80,19 @@ synthetic test set:
 | Macro precision | 0.90 |
 | Macro recall | 0.85 |
 | Macro F1 | 0.88 |
-| Per-entity precision (`person`, `address`) | 0.80 |
-| Per-entity recall (`person`, `address`) | 0.80 |
+| Per-entity precision (each model subtype) | 0.80 |
+| Per-entity recall (each model subtype) | 0.80 |
 
 Metrics use exact span and subtype matches. These numbers show the pipeline can learn
-its synthetic task; they do not measure performance on real names and addresses. See
+its synthetic task; they do not measure performance on real-world personal data. See
 [ml/artifacts/model-card.md](ml/artifacts/model-card.md) for the checked-in model's
 training settings, evaluation results, and known limitations.
+
+Training generates examples with the Faker library (`en_US`) embedded in document
+templates and free prose. The training code targets artifact `schema_version` 3 for
+the kitchen-sink tag set. Confirm the checked-in
+[ml/artifacts/manifest.json](ml/artifacts/manifest.json) before promoting a new
+release model.
 
 ## Docker Compose
 
@@ -88,13 +108,21 @@ Wait for readiness:
 curl -sf http://127.0.0.1:8080/health/ready
 ```
 
-Submit a request (exactly one multipart part named `input`):
+Submit ASCII text (exactly one multipart part named `input`):
 
 ```bash
 printf 'Contact ada@example.com for details.' |
   curl --silent --show-error --fail-with-body \
     --form 'input=<-' \
     http://127.0.0.1:8080/api/v1/find/ascii
+```
+
+Submit an image for OCR then detection:
+
+```bash
+curl --silent --show-error --fail-with-body \
+  --form 'input=@./sample.png;type=image/png' \
+  http://127.0.0.1:8080/api/v1/find/image
 ```
 
 Stop the stack:
@@ -120,9 +148,12 @@ to that path. Rotating the key changes subsequent `input_hash` and `entity_hash`
 
 ## API
 
+Swagger UI: `/api/v1/docs`. OpenAPI document: `/api/v1/openapi.json`.
+
+### `POST /api/v1/find/ascii`
+
 | Item | Value |
 | --- | --- |
-| Endpoint | `POST /api/v1/find/ascii` |
 | Request | `multipart/form-data` with exactly one part named `input` |
 | Part content types | `text/plain`, `application/octet-stream`, or omitted |
 | Max input size | 1 MiB (1,048,576 bytes) default |
@@ -132,7 +163,20 @@ to that path. Rotating the key changes subsequent `input_hash` and `entity_hash`
 | Entity order | Sorted by `start`, then `end`, then `sub_type` |
 | Digests | Lowercase 64-character HMAC-SHA-256 hex (`input_hash`, `entity_hash`) |
 
-Swagger UI: `/api/v1/docs`. OpenAPI document: `/api/v1/openapi.json`.
+### `POST /api/v1/find/image`
+
+| Item | Value |
+| --- | --- |
+| Request | `multipart/form-data` with exactly one part named `input` |
+| Part content types | `image/png`, `image/jpeg`, `image/webp`, or omitted when magic sniff matches |
+| Max image size | 10 MiB (10,485,760 bytes) default |
+| OCR | English Tesseract CLI in the API process (stdin image; no temp file) |
+| Detection | Same regex + model merge as ascii find, on OCR ASCII text |
+| Digests | `ocr_hash` (HMAC of OCR text) and per-entity `entity_hash` |
+| Geometry | `box` with integer `x`, `y`, `width`, `height` (image top-left origin) |
+| Privacy | Never returns OCR plaintext or matched entity values |
+
+Entities without overlapping OCR word boxes are omitted from the image response.
 
 ### Errors
 
@@ -141,13 +185,13 @@ All errors use `application/problem+json` and never quote submitted content.
 | Status | Condition |
 | --- | --- |
 | `400` | Empty input, missing part, extra part, or malformed multipart body |
-| `413` | Input or complete multipart body exceeds configured limits |
+| `413` | Input, image, OCR text, or complete multipart body exceeds configured limits |
 | `415` | Unsupported request or part content type |
-| `422` | Input contains a byte outside the accepted ASCII set |
+| `422` | ASCII find input or OCR text contains a byte outside the accepted ASCII set |
 | `429` | Rate limit or concurrency limit reached |
 | `502` | Sidecar returns an invalid response |
-| `503` | Inference unavailable |
-| `504` | Inference exceeds its deadline |
+| `503` | Inference unavailable, or OCR binary missing / hard failure |
+| `504` | Inference or OCR exceeds its deadline |
 
 ## Kubernetes and OpenShift
 
@@ -188,7 +232,8 @@ helm upgrade piisser deploy/helm/piisser \
   --set route.host=piisser.apps.example.com
 ```
 
-The pod runs both containers with read-only root filesystems. Only port 8080 is
+The pod runs both containers with read-only root filesystems. Image OCR feeds
+Tesseract via stdin so the API needs no writable scratch volume. Only port 8080 is
 exposed through the Service, Ingress, or Route. The ML sidecar binds to loopback only.
 
 ## Configuration
@@ -201,9 +246,13 @@ exposed through the Service, Ingress, or Route. The ML sidecar binds to loopback
 | `PIISSER_INFERENCE_URL` | `http://127.0.0.1:8091` | Loopback sidecar URL (must be `http` on loopback) |
 | `PIISSER_PATTERNS_FILE` | embedded default | Path to regex rules JSON (optional) |
 | `PIISSER_HMAC_KEY_FILE` | *(required)* | Path to base64 HMAC key file |
-| `PIISSER_MAX_INPUT_BYTES` | `1048576` | Maximum input size in bytes |
+| `PIISSER_MAX_INPUT_BYTES` | `1048576` | Maximum ASCII / OCR-text size in bytes |
+| `PIISSER_MAX_IMAGE_BYTES` | `10485760` | Maximum image part size for `/find/image` |
 | `PIISSER_MULTIPART_OVERHEAD_BYTES` | `65536` | Extra bytes allowed for multipart framing |
 | `PIISSER_INFERENCE_TIMEOUT` | `5s` | Sidecar call deadline |
+| `PIISSER_OCR_TIMEOUT` | `10s` | Tesseract OCR subprocess deadline |
+| `PIISSER_TESSERACT_BIN` | `tesseract` | Tesseract CLI path |
+| `PIISSER_TESSDATA_DIR` | *(image default)* | Directory containing `eng.traineddata` |
 | `PIISSER_INFERENCE_READY_TIMEOUT` | `120s` | Startup wait for sidecar `/health/ready` |
 | `PIISSER_REQUESTS_PER_MINUTE` | `60` | Per-source rate limit |
 | `PIISSER_RATE_BURST` | `10` | Rate-limit burst size |
@@ -211,6 +260,9 @@ exposed through the Service, Ingress, or Route. The ML sidecar binds to loopback
 | `PIISSER_RATE_ENTRY_TTL` | `10m` | Inactivity expiry for rate-limit entries |
 | `PIISSER_MAX_CONCURRENT` | `32` | Maximum in-flight requests per replica |
 | `PIISSER_TRUSTED_PROXY_CIDRS` | *(empty)* | Comma-separated CIDRs; forwarding headers honored only from these peers |
+
+The API container installs Debian `tesseract-ocr` and English tessdata. See
+[deploy/tessdata/README.md](deploy/tessdata/README.md).
 
 Helm values under `api.*` in `deploy/helm/piisser/values.yaml` map to these variables.
 

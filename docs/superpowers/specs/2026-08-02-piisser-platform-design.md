@@ -43,7 +43,7 @@ regex-only and is not a model label. The kitchen-sink model taxonomy, synthetic
 generation design, and artifact migration are defined in
 [the Faker kitchen-sink PII detection design](2026-08-03-faker-kitchen-sink-pii-design.md).
 
-The first release does not support Unicode, documents, images, authentication, user-provided training data, distributed rate limits, or storing and redacting submitted text. It does not claim real-world model accuracy from synthetic evaluation results.
+The first release does not support Unicode, PDF/TIFF documents, authentication, user-provided training data, distributed rate limits, or storing and redacting submitted text. It does not claim real-world model accuracy from synthetic evaluation results. PNG/JPEG/WebP image ingest via OCR is supported; see [the image find OCR design](2026-08-03-find-image-ocr-design.md).
 
 ## Architecture
 
