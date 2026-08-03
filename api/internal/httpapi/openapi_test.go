@@ -89,6 +89,32 @@ func TestOpenAPIDocument(t *testing.T) {
 		}
 	}
 
+	image := doc.Paths.Find("/api/v1/find/image")
+	if image == nil || image.Post == nil {
+		t.Fatal("missing POST /api/v1/find/image")
+	}
+	imageOK := image.Post.Responses.Status(200)
+	if imageOK == nil || imageOK.Value == nil {
+		t.Fatal("missing image 200 response")
+	}
+	imageJSON := imageOK.Value.Content.Get("application/json")
+	if imageJSON == nil || imageJSON.Schema == nil || imageJSON.Schema.Value == nil {
+		t.Fatal("missing image response schema")
+	}
+	imageProps := imageJSON.Schema.Value.Properties
+	for _, name := range []string{"ocr_hash", "bytes_processed", "elapsed_time_ms", "detected_entities"} {
+		if imageProps[name] == nil {
+			t.Fatalf("missing image response field %s", name)
+		}
+	}
+	imageEntity := imageProps["detected_entities"].Value.Items.Value
+	if imageEntity.Properties["box"] == nil {
+		t.Fatal("missing image entity box")
+	}
+	if imageEntity.Properties["text"] != nil {
+		t.Fatal("image response must not contain OCR text")
+	}
+
 	if doc.Paths.Find("/api/v1/openapi.json") == nil {
 		t.Fatal("missing openapi path")
 	}

@@ -140,6 +140,122 @@
         }
       }
     },
+    "/api/v1/find/image": {
+      "post": {
+        "summary": "Find PII and secrets in an image",
+        "operationId": "findImage",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["input"],
+                "properties": {
+                  "input": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "Exactly one PNG, JPEG, or WebP image multipart part named input."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Detection completed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImageDetectionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing, empty, extra, or malformed multipart input",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Image, OCR text, or complete multipart body exceeds configured limits",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported request, part, or image media type",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "OCR output contains bytes outside the accepted ASCII set",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate or concurrency limit exceeded",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Inference returned an invalid response",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OCR or inference is unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "OCR or inference exceeded its deadline",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/openapi.json": {
       "get": {
         "summary": "OpenAPI document",
@@ -282,6 +398,73 @@
           "entity_hash": {
             "type": "string",
             "description": "Lowercase HMAC-SHA-256 digest of the entity bytes. Matched values are never returned."
+          }
+        }
+      },
+      "ImageDetectionResponse": {
+        "type": "object",
+        "required": [
+          "ocr_hash",
+          "bytes_processed",
+          "elapsed_time_ms",
+          "detected_entities"
+        ],
+        "properties": {
+          "ocr_hash": {
+            "type": "string",
+            "description": "Lowercase HMAC-SHA-256 digest of the OCR text. OCR text is never returned."
+          },
+          "bytes_processed": {
+            "type": "integer",
+            "description": "Number of OCR text bytes processed."
+          },
+          "elapsed_time_ms": {
+            "type": "integer",
+            "description": "Elapsed processing time in milliseconds before response encoding."
+          },
+          "detected_entities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImageDetectedEntity"
+            }
+          }
+        }
+      },
+      "ImageDetectedEntity": {
+        "type": "object",
+        "required": ["type", "sub_type", "entity_hash", "box"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["pii", "secret"]
+          },
+          "sub_type": {
+            "type": "string"
+          },
+          "entity_hash": {
+            "type": "string",
+            "description": "Lowercase HMAC-SHA-256 digest of the matched OCR text. Matched values are never returned."
+          },
+          "box": {
+            "$ref": "#/components/schemas/Box"
+          }
+        }
+      },
+      "Box": {
+        "type": "object",
+        "required": ["x", "y", "width", "height"],
+        "properties": {
+          "x": {
+            "type": "integer"
+          },
+          "y": {
+            "type": "integer"
+          },
+          "width": {
+            "type": "integer"
+          },
+          "height": {
+            "type": "integer"
           }
         }
       },
