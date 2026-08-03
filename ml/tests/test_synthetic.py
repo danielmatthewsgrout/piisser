@@ -9,9 +9,7 @@ from piisser_ml.synthetic import generate_examples
 
 SPLITS = ("train", "validation", "test")
 AsciiToken = namedtuple("AsciiToken", ("start", "end"))
-ASCII_TOKEN_PATTERN = re.compile(
-    rb"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*|[^\s]"
-)
+ASCII_TOKEN_PATTERN = re.compile(rb"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*|[^\s]")
 
 
 def pretokenize_ascii(text: str) -> tuple[AsciiToken, ...]:

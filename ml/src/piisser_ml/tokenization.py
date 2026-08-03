@@ -21,9 +21,7 @@ TOKEN_OVERLAP = 32
 ASCII_TOKEN_PATTERN = re.compile(rb"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*|[^\s]")
 _SUPPORTED_CONTROLS = frozenset((0x09, 0x0A, 0x0D))
 _TAG_DETAILS: tuple[tuple[str, EntitySubtype] | None, ...] = (None,) + tuple(
-    (prefix, sub_type)
-    for sub_type in ENTITY_SUBTYPES
-    for prefix in ("B", "I")
+    (prefix, sub_type) for sub_type in ENTITY_SUBTYPES for prefix in ("B", "I")
 )
 
 

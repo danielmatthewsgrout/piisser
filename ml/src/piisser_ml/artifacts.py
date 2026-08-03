@@ -321,13 +321,9 @@ def _validate_metric_consistency(metrics: Metrics) -> None:
         ):
             raise ValueError(f"{sub_type} F1 is inconsistent")
     for field in ("precision", "recall", "f1"):
-        expected = (
-            sum(
-                getattr(metrics.by_subtype[sub_type], field)
-                for sub_type in ENTITY_SUBTYPES
-            )
-            / len(ENTITY_SUBTYPES)
-        )
+        expected = sum(
+            getattr(metrics.by_subtype[sub_type], field) for sub_type in ENTITY_SUBTYPES
+        ) / len(ENTITY_SUBTYPES)
         actual = getattr(metrics, f"macro_{field}")
         if not isclose(
             actual,

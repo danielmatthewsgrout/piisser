@@ -54,8 +54,7 @@ _SPLIT_WORDING: dict[Split, str] = {
 
 def _is_supported_ascii(text: str) -> bool:
     return all(
-        character in "\t\n\r" or 0x20 <= ord(character) <= 0x7E
-        for character in text
+        character in "\t\n\r" or 0x20 <= ord(character) <= 0x7E for character in text
     )
 
 

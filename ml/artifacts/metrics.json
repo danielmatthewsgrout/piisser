@@ -1,17 +1,72 @@
 {
   "by_subtype": {
     "address": {
+      "f1": 0.8872180451127819,
+      "precision": 0.8872180451127819,
+      "recall": 0.8872180451127819
+    },
+    "date_of_birth": {
       "f1": 1.0,
       "precision": 1.0,
       "recall": 1.0
     },
+    "drivers_license": {
+      "f1": 1.0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "email": {
+      "f1": 1.0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "iban": {
+      "f1": 1.0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "ip_address": {
+      "f1": 1.0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "passport": {
+      "f1": 0.9948717948717948,
+      "precision": 1.0,
+      "recall": 0.9897959183673469
+    },
+    "payment_card": {
+      "f1": 0.9926289926289927,
+      "precision": 0.9901960784313726,
+      "recall": 0.9950738916256158
+    },
     "person": {
-      "f1": 0.9666666666666667,
-      "precision": 0.9666666666666667,
-      "recall": 0.9666666666666667
+      "f1": 0.9718749999999999,
+      "precision": 0.9749216300940439,
+      "recall": 0.9688473520249221
+    },
+    "phone": {
+      "f1": 1.0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "ssn": {
+      "f1": 1.0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "url": {
+      "f1": 1.0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "username": {
+      "f1": 0.9779951100244498,
+      "precision": 0.9803921568627451,
+      "recall": 0.975609756097561
     }
   },
-  "macro_f1": 0.9833333333333334,
-  "macro_precision": 0.9833333333333334,
-  "macro_recall": 0.9833333333333334
+  "macro_f1": 0.9865068417413861,
+  "macro_precision": 0.9871329161923803,
+  "macro_recall": 0.9858880740944791
 }

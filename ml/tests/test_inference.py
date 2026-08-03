@@ -12,7 +12,12 @@ import pytest
 import piisser_ml.inference as inference_module
 from piisser_ml.artifacts import LoadedArtifact
 from piisser_ml.bio import TAG_TO_ID, TAGS
-from piisser_ml.domain import ENTITY_SUBTYPES, ArtifactManifest, DetectedSpan, LabeledSpan
+from piisser_ml.domain import (
+    ENTITY_SUBTYPES,
+    ArtifactManifest,
+    DetectedSpan,
+    LabeledSpan,
+)
 from piisser_ml.inference import InferenceEngine
 from piisser_ml.tokenization import (
     WindowedTokens,
