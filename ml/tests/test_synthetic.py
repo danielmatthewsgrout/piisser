@@ -1,10 +1,10 @@
-from itertools import combinations
-from collections import namedtuple
 import re
+from collections import namedtuple
+from itertools import combinations
 
+from piisser_ml import synthetic
 from piisser_ml.bio import TAGS
 from piisser_ml.domain import ENTITY_SUBTYPES, Example
-from piisser_ml import synthetic
 from piisser_ml.synthetic import generate_examples
 
 SPLITS = ("train", "validation", "test")

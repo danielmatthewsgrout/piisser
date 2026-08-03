@@ -1,6 +1,5 @@
-from piisser_ml.bio import TAGS, TAG_TO_ID
+from piisser_ml.bio import TAG_TO_ID, TAGS
 from piisser_ml.domain import ENTITY_SUBTYPES, ArtifactManifest
-
 
 EXPECTED_SUBTYPES = (
     "person",
