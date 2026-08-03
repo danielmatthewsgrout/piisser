@@ -20,6 +20,9 @@ func TestTesseractRunParsesStdoutTSV(t *testing.T) {
 			if name != "tesseract" {
 				t.Fatalf("name %q", name)
 			}
+			if len(args) == 0 || args[0] != "stdin" {
+				t.Fatalf("input argument %q, want stdin", args)
+			}
 			for _, expected := range []string{"stdout", "tsv", "-l", "eng", "--tessdata-dir", "/tessdata"} {
 				if !slices.Contains(args, expected) {
 					t.Fatalf("args %q missing %q", args, expected)

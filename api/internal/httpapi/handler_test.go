@@ -347,6 +347,63 @@ func TestFindImageUnavailableOCR(t *testing.T) {
 	assertProblem(t, rec, http.StatusServiceUnavailable)
 }
 
+func TestFindImageOCRResultStatusCoverage(t *testing.T) {
+	newSettings := func() config.Settings {
+		settings := testSettings()
+		settings.MaxImageBytes = 1024
+		settings.OCRTimeout = time.Second
+		return settings
+	}
+
+	t.Run("413_text_too_large", func(t *testing.T) {
+		settings := newSettings()
+		settings.MaxInputBytes = 3
+		router := newTestImageRouter(t, nil, stubOCR{result: ocr.Result{Text: []byte("four")}}, settings)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, imageMultipartRequest(t, minimalPNG()))
+		assertProblem(t, rec, http.StatusRequestEntityTooLarge)
+	})
+
+	t.Run("422_non_ascii_text", func(t *testing.T) {
+		router := newTestImageRouter(t, nil, stubOCR{result: ocr.Result{Text: []byte("Café")}}, newSettings())
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, imageMultipartRequest(t, minimalPNG()))
+		assertProblem(t, rec, http.StatusUnprocessableEntity)
+	})
+
+	t.Run("504_deadline", func(t *testing.T) {
+		router := newTestImageRouter(t, nil, stubOCR{err: context.DeadlineExceeded}, newSettings())
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, imageMultipartRequest(t, minimalPNG()))
+		assertProblem(t, rec, http.StatusGatewayTimeout)
+	})
+
+	t.Run("200_empty_text", func(t *testing.T) {
+		detector := &stubDetector{
+			response: domain.Response{
+				InputHash:        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				DetectedEntities: []domain.DetectedEntity{},
+			},
+		}
+		router := newTestImageRouter(t, detector, stubOCR{result: ocr.Result{}}, newSettings())
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, imageMultipartRequest(t, minimalPNG()))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status %d body=%s", rec.Code, rec.Body.String())
+		}
+		var response domain.ImageResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		if response.OCRHash != detector.response.InputHash {
+			t.Fatalf("ocr_hash %q", response.OCRHash)
+		}
+		if len(response.DetectedEntities) != 0 {
+			t.Fatalf("entities %#v", response.DetectedEntities)
+		}
+	})
+}
+
 func newTestImageRouter(t *testing.T, detector *stubDetector, runner ocr.Runner, settings config.Settings) http.Handler {
 	t.Helper()
 	if detector == nil {
