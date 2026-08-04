@@ -31,7 +31,7 @@ if [[ "$ready" -ne 1 ]]; then
   exit 1
 fi
 
-PERSON='Celphine Fairchild'
+PERSON='Ada Lovelace'
 ADDRESS='4 Northstar Lane'
 EMAIL='ada@example.com'
 PHONE='+1-415-555-2671'
@@ -94,11 +94,11 @@ assert entities == sorted_check, "entities must be ordered by start, end, sub_ty
 
 seen = set()
 for ent, (typ, sub, start, end) in zip(entities, expected, strict=True):
-    assert set(ent) == {"type", "sub_type", "start", "end", "entity_hash"}
-    assert ent["type"] == typ
-    assert ent["sub_type"] == sub
-    assert ent["start"] == start
-    assert ent["end"] == end
+    assert set(ent) == {"type", "sub_type", "start", "end", "entity_hash"}, ent
+    assert ent["type"] == typ, ent
+    assert ent["sub_type"] == sub, (ent, expected)
+    assert ent["start"] == start, (ent, start, end, request_text[ent["start"]:ent["end"]])
+    assert ent["end"] == end, (ent, start, end, request_text[ent["start"]:ent["end"]])
     assert request_text[start:end] == {
         "person": person,
         "address": address,
@@ -108,7 +108,7 @@ for ent, (typ, sub, start, end) in zip(entities, expected, strict=True):
         "payment_card": card,
         "api_secret": secret,
     }[sub]
-    assert re.fullmatch(r"[0-9a-f]{64}", ent["entity_hash"])
+    assert re.fullmatch(r"[0-9a-f]{64}", ent["entity_hash"]), ent["entity_hash"]
     assert ent["entity_hash"] == keyed(request_text[start:end].encode("ascii"))
     seen.add(sub)
 
