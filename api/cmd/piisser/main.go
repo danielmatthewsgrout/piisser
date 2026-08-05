@@ -20,6 +20,7 @@ import (
 	"github.com/danielmatthewsgrout/piisser/api/internal/limits"
 	"github.com/danielmatthewsgrout/piisser/api/internal/ocr"
 	"github.com/danielmatthewsgrout/piisser/api/internal/patterns"
+	"github.com/danielmatthewsgrout/piisser/api/internal/profanity"
 	"github.com/danielmatthewsgrout/piisser/api/internal/security"
 	"golang.org/x/sys/unix"
 )
@@ -58,6 +59,11 @@ func run(
 		return err
 	}
 
+	profanityDetector, err := loadProfanity(settings.ProfanityList, settings.ProfanityMinConfidence)
+	if err != nil {
+		return err
+	}
+
 	digester, err := security.NewDigester(settings.HMACKey)
 	if err != nil {
 		return err
@@ -73,7 +79,7 @@ func run(
 		return fmt.Errorf("inference readiness: %w", err)
 	}
 
-	service := detection.NewService(regexDetector, client, digester)
+	service := detection.NewService(regexDetector, client, profanityDetector, digester)
 	resolver := limits.NewResolver(settings.TrustedProxies)
 	limiter := limits.NewSourceLimiter(
 		settings.RequestsPerMinute,
@@ -173,4 +179,20 @@ func loadPatterns(path string) (*patterns.Detector, error) {
 		return nil, err
 	}
 	return patterns.Load(data)
+}
+
+func loadProfanity(path string, minConfidence float64) (*profanity.Detector, error) {
+	var (
+		entries []profanity.Entry
+		err     error
+	)
+	if path == "" {
+		entries, err = profanity.DefaultList()
+	} else {
+		entries, err = profanity.LoadListFile(path)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("profanity list: %w", err)
+	}
+	return profanity.NewDetector(entries, minConfidence), nil
 }

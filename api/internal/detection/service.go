@@ -15,14 +15,19 @@ type ModelDetector interface {
 	Detect(ctx context.Context, input []byte) ([]domain.Candidate, error)
 }
 
-type Service struct {
-	regex    RegexDetector
-	model    ModelDetector
-	digester *security.Digester
+type ProfanityDetector interface {
+	Find(input []byte) []domain.Candidate
 }
 
-func NewService(regex RegexDetector, model ModelDetector, digester *security.Digester) *Service {
-	return &Service{regex: regex, model: model, digester: digester}
+type Service struct {
+	regex     RegexDetector
+	model     ModelDetector
+	profanity ProfanityDetector
+	digester  *security.Digester
+}
+
+func NewService(regex RegexDetector, model ModelDetector, profanity ProfanityDetector, digester *security.Digester) *Service {
+	return &Service{regex: regex, model: model, profanity: profanity, digester: digester}
 }
 
 func (s *Service) Detect(ctx context.Context, input []byte) (domain.Response, error) {
@@ -31,8 +36,12 @@ func (s *Service) Detect(ctx context.Context, input []byte) (domain.Response, er
 	if err != nil {
 		return domain.Response{}, err
 	}
+	var profanityHits []domain.Candidate
+	if s.profanity != nil {
+		profanityHits = s.profanity.Find(input)
+	}
 
-	merged := Merge(append(append([]domain.Candidate{}, regexHits...), modelHits...))
+	merged := Merge(append(append(append([]domain.Candidate{}, regexHits...), modelHits...), profanityHits...))
 	entities := make([]domain.DetectedEntity, 0, len(merged))
 	for _, c := range merged {
 		entities = append(entities, domain.DetectedEntity{
@@ -41,6 +50,7 @@ func (s *Service) Detect(ctx context.Context, input []byte) (domain.Response, er
 			Start:      c.Start,
 			End:        c.End,
 			EntityHash: s.digester.Sum(input[c.Start:c.End]),
+			Confidence: c.Confidence,
 		})
 	}
 

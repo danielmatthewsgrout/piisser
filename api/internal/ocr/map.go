@@ -23,6 +23,7 @@ func MapEntities(tokens []Token, entities []domain.DetectedEntity) []domain.Imag
 				Type:       entity.Type,
 				SubType:    entity.SubType,
 				EntityHash: entity.EntityHash,
+				Confidence: entity.Confidence,
 				Box:        box,
 			})
 		}

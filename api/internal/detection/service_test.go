@@ -32,6 +32,16 @@ func TestMergePrefersRegexOverModel(t *testing.T) {
 	}
 }
 
+func TestMergePrefersPIIOverProfanity(t *testing.T) {
+	got := Merge([]domain.Candidate{
+		{Type: domain.EntityTypeProfanity, SubType: domain.SubTypeMild, Start: 0, End: 8, Source: domain.SourceWordlist, Priority: 20, Confidence: 1},
+		{Type: domain.EntityTypePII, SubType: domain.SubTypePerson, Start: 2, End: 10, Source: domain.SourceModel, Priority: 0, Confidence: 0.9},
+	})
+	if len(got) != 1 || got[0].Type != domain.EntityTypePII {
+		t.Fatalf("unexpected merge: %#v", got)
+	}
+}
+
 func TestMergePrefersLargerRegexPriority(t *testing.T) {
 	got := Merge([]domain.Candidate{
 		{Type: domain.EntityTypePII, SubType: domain.SubTypePhone, Start: 0, End: 10, Source: domain.SourceRegex, Priority: 40, Confidence: 1},
@@ -155,7 +165,7 @@ func TestServiceRunsRegexBeforeModel(t *testing.T) {
 	}
 	t.Cleanup(digester.Close)
 
-	svc := NewService(regex, model, digester)
+	svc := NewService(regex, model, nil, digester)
 	if _, err := svc.Detect(context.Background(), []byte("hello")); err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +192,7 @@ func TestServiceFailsClosedOnModelError(t *testing.T) {
 	}
 	t.Cleanup(digester.Close)
 
-	svc := NewService(regex, model, digester)
+	svc := NewService(regex, model, nil, digester)
 	resp, err := svc.Detect(context.Background(), []byte(marker))
 	if !errors.Is(err, modelErr) {
 		t.Fatalf("got err %v, want %v", err, modelErr)
@@ -213,7 +223,7 @@ func TestServiceDigestsExactRangesWithoutEntityValues(t *testing.T) {
 	}
 	t.Cleanup(digester.Close)
 
-	svc := NewService(regex, model, digester)
+	svc := NewService(regex, model, nil, digester)
 	resp, err := svc.Detect(context.Background(), input)
 	if err != nil {
 		t.Fatal(err)
@@ -266,7 +276,7 @@ func TestServiceOutputSortingStable(t *testing.T) {
 	}
 	t.Cleanup(digester.Close)
 
-	svc := NewService(regex, model, digester)
+	svc := NewService(regex, model, nil, digester)
 	resp, err := svc.Detect(context.Background(), input)
 	if err != nil {
 		t.Fatal(err)

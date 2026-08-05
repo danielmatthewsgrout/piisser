@@ -38,9 +38,10 @@ PHONE='+1-415-555-2671'
 IP='192.0.2.10'
 CARD='4111 1111 1111 1111'
 SECRET='AKIAIOSFODNN7EXAMPLE'
+PROFANITY='d*amn'
 MARKER='E2E_PRIVATE_MARKER_7c4e91ab'
 
-request_text="Person gamma record: ${PERSON}. Address gamma record: ${ADDRESS}. gamma filed. Email ${EMAIL} phone ${PHONE} host ${IP} card ${CARD} key ${SECRET} marker ${MARKER}."
+request_text="Person gamma record: ${PERSON}. Address gamma record: ${ADDRESS}. gamma filed. Email ${EMAIL} phone ${PHONE} host ${IP} card ${CARD} key ${SECRET} note ${PROFANITY} marker ${MARKER}."
 
 response="$(
   printf '%s' "$request_text" |
@@ -53,8 +54,8 @@ printf '%s' "$response" | python3 -c '
 import base64, hashlib, hmac, json, re, sys
 
 request_text = sys.argv[1]
-person, address, email, phone, ip, card, secret, marker = sys.argv[2:10]
-matched = (person, address, email, phone, ip, card, secret)
+person, address, email, phone, ip, card, secret, profanity, marker = sys.argv[2:11]
+matched = (person, address, email, phone, ip, card, secret, profanity)
 
 payload = json.load(sys.stdin)
 assert isinstance(payload, dict), "response must be an object"
@@ -82,9 +83,10 @@ expected = [
     ("pii", "ip_address", request_text.index(ip), request_text.index(ip) + len(ip)),
     ("pii", "payment_card", request_text.index(card), request_text.index(card) + len(card)),
     ("secret", "api_secret", request_text.index(secret), request_text.index(secret) + len(secret)),
+    ("profanity", "mild", request_text.index(profanity), request_text.index(profanity) + len(profanity)),
 ]
 entities = payload["detected_entities"]
-assert isinstance(entities, list) and len(entities) == 7, entities
+assert isinstance(entities, list) and len(entities) == 8, entities
 
 sorted_check = sorted(
     entities,
@@ -94,11 +96,12 @@ assert entities == sorted_check, "entities must be ordered by start, end, sub_ty
 
 seen = set()
 for ent, (typ, sub, start, end) in zip(entities, expected, strict=True):
-    assert set(ent) == {"type", "sub_type", "start", "end", "entity_hash"}, ent
+    assert set(ent) == {"type", "sub_type", "start", "end", "entity_hash", "confidence"}, ent
     assert ent["type"] == typ, ent
     assert ent["sub_type"] == sub, (ent, expected)
     assert ent["start"] == start, (ent, start, end, request_text[ent["start"]:ent["end"]])
     assert ent["end"] == end, (ent, start, end, request_text[ent["start"]:ent["end"]])
+    assert isinstance(ent["confidence"], (int, float)) and 0.0 <= float(ent["confidence"]) <= 1.0, ent
     assert request_text[start:end] == {
         "person": person,
         "address": address,
@@ -107,20 +110,21 @@ for ent, (typ, sub, start, end) in zip(entities, expected, strict=True):
         "ip_address": ip,
         "payment_card": card,
         "api_secret": secret,
+        "mild": profanity,
     }[sub]
     assert re.fullmatch(r"[0-9a-f]{64}", ent["entity_hash"]), ent["entity_hash"]
     assert ent["entity_hash"] == keyed(request_text[start:end].encode("ascii"))
     seen.add(sub)
 
 assert seen == {
-    "person", "address", "email", "phone", "ip_address", "payment_card", "api_secret"
+    "person", "address", "email", "phone", "ip_address", "payment_card", "api_secret", "mild"
 }
 
 raw = json.dumps(payload)
 for value in matched:
     assert value not in raw, f"matched value leaked in response: {value!r}"
 assert marker not in raw
-' "$request_text" "$PERSON" "$ADDRESS" "$EMAIL" "$PHONE" "$IP" "$CARD" "$SECRET" "$MARKER"
+' "$request_text" "$PERSON" "$ADDRESS" "$EMAIL" "$PHONE" "$IP" "$CARD" "$SECRET" "$PROFANITY" "$MARKER"
 
 empty_code="$(
   printf '' |
@@ -160,7 +164,7 @@ ml_cid="$("${COMPOSE[@]}" ps -q ml)"
 [[ -n "$api_cid" && -n "$ml_cid" ]] || { echo "missing container ids" >&2; exit 1; }
 
 logs="$(docker logs "$api_cid" 2>&1; docker logs "$ml_cid" 2>&1)"
-for value in "$PERSON" "$ADDRESS" "$EMAIL" "$PHONE" "$IP" "$CARD" "$SECRET" "$MARKER"; do
+for value in "$PERSON" "$ADDRESS" "$EMAIL" "$PHONE" "$IP" "$CARD" "$SECRET" "$PROFANITY" "$MARKER"; do
   if grep -F -- "$value" <<<"$logs" >/dev/null; then
     echo "log leakage of matched/private value" >&2
     exit 1
@@ -207,7 +211,7 @@ fi
 
 request_text=''
 response=''
-PERSON=''; ADDRESS=''; EMAIL=''; PHONE=''; IP=''; CARD=''; SECRET=''; MARKER=''
+PERSON=''; ADDRESS=''; EMAIL=''; PHONE=''; IP=''; CARD=''; SECRET=''; PROFANITY=''; MARKER=''
 logs=''
 
 echo "e2e passed"

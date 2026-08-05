@@ -35,6 +35,7 @@ The initial entity set is:
 | `pii` | `username` | TensorFlow model |
 | `pii` | `url` | TensorFlow model |
 | `secret` | `api_secret` | Regular expression |
+| `profanity` | `mild` / `strong` / `slur` | Word-list detector (gateway) |
 
 The model emits all thirteen PII subtypes. Regex rules remain a second detection
 path for `email`, `phone`, `ip_address`, `payment_card`, and `api_secret`; a
@@ -42,6 +43,9 @@ validated regex span wins when it overlaps a model span. `api_secret` remains
 regex-only and is not a model label. The kitchen-sink model taxonomy, synthetic
 generation design, and artifact migration are defined in
 [the Faker kitchen-sink PII detection design](2026-08-03-faker-kitchen-sink-pii-design.md).
+Profanity detection (severity-tagged word list, obfuscation-resistant matching,
+and `confidence` on all entities) is defined in
+[the profanity detection design](2026-08-05-profanity-detection-design.md).
 
 The first release does not support Unicode, PDF/TIFF documents, authentication, user-provided training data, distributed rate limits, or storing and redacting submitted text. It does not claim real-world model accuracy from synthetic evaluation results. PNG/JPEG/WebP image ingest via OCR is supported; see [the image find OCR design](2026-08-03-find-image-ocr-design.md).
 

@@ -83,11 +83,25 @@ func collapseDuplicates(candidates []domain.Candidate) []domain.Candidate {
 	return out
 }
 
+func typeRank(t domain.EntityType) int {
+	switch t {
+	case domain.EntityTypeSecret:
+		return 2
+	case domain.EntityTypePII:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func betterWinner(a, b domain.Candidate) bool {
 	aRegex := a.Source == domain.SourceRegex
 	bRegex := b.Source == domain.SourceRegex
 	if aRegex != bRegex {
 		return aRegex
+	}
+	if ra, rb := typeRank(a.Type), typeRank(b.Type); ra != rb {
+		return ra > rb
 	}
 	if a.Priority != b.Priority {
 		return a.Priority > b.Priority

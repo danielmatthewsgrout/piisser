@@ -25,6 +25,8 @@ type Settings struct {
 	MaxConcurrent          int
 	TrustedProxies         []*net.IPNet
 	PatternsFile           string
+	ProfanityList          string
+	ProfanityMinConfidence float64
 	HMACKey                []byte
 	MaxImageBytes          int64
 	TesseractBin           string
@@ -36,6 +38,8 @@ func Load(getenv func(string) string) (Settings, error) {
 	settings := Settings{
 		ListenAddress:          valueOrDefault(getenv("PIISSER_LISTEN_ADDRESS"), ":8080"),
 		PatternsFile:           getenv("PIISSER_PATTERNS_FILE"),
+		ProfanityList:          getenv("PIISSER_PROFANITY_LIST"),
+		ProfanityMinConfidence: 0.70,
 		MaxInputBytes:          1_048_576,
 		MultipartOverheadBytes: 65_536,
 		InferenceTimeout:       5 * time.Second,
@@ -119,6 +123,12 @@ func Load(getenv func(string) string) (Settings, error) {
 		settings.OCRTimeout, err = time.ParseDuration(raw)
 		if err != nil {
 			return Settings{}, fmt.Errorf("PIISSER_OCR_TIMEOUT: %w", err)
+		}
+	}
+	if raw := getenv("PIISSER_PROFANITY_MIN_CONFIDENCE"); raw != "" {
+		settings.ProfanityMinConfidence, err = strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return Settings{}, fmt.Errorf("PIISSER_PROFANITY_MIN_CONFIDENCE: %w", err)
 		}
 	}
 
@@ -270,6 +280,9 @@ func validateLimits(settings Settings) error {
 	}
 	if settings.OCRTimeout <= 0 {
 		return fmt.Errorf("PIISSER_OCR_TIMEOUT: must be positive")
+	}
+	if settings.ProfanityMinConfidence < 0 || settings.ProfanityMinConfidence > 1 {
+		return fmt.Errorf("PIISSER_PROFANITY_MIN_CONFIDENCE: must be between 0 and 1")
 	}
 	if settings.RateBurst > settings.RateMaxEntries {
 		return fmt.Errorf("invalid limit relationship: rate burst cannot exceed rate max entries")

@@ -48,7 +48,8 @@
                           "sub_type": "email",
                           "start": 6,
                           "end": 18,
-                          "entity_hash": "c61a5cf20f65f4fcff145d3f6db9d51a9d72f0548e747609d863f31ef9212954"
+                          "entity_hash": "c61a5cf20f65f4fcff145d3f6db9d51a9d72f0548e747609d863f31ef9212954",
+                          "confidence": 1.0
                         }
                       ]
                     }
@@ -362,11 +363,11 @@
       },
       "DetectedEntity": {
         "type": "object",
-        "required": ["type", "sub_type", "start", "end", "entity_hash"],
+        "required": ["type", "sub_type", "start", "end", "entity_hash", "confidence"],
         "properties": {
           "type": {
             "type": "string",
-            "enum": ["pii", "secret"]
+            "enum": ["pii", "secret", "profanity"]
           },
           "sub_type": {
             "type": "string",
@@ -384,7 +385,10 @@
               "iban",
               "username",
               "url",
-              "api_secret"
+              "api_secret",
+              "mild",
+              "strong",
+              "slur"
             ]
           },
           "start": {
@@ -398,6 +402,12 @@
           "entity_hash": {
             "type": "string",
             "description": "Lowercase HMAC-SHA-256 digest of the entity bytes. Matched values are never returned."
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Detector confidence in [0.0, 1.0]."
           }
         }
       },
@@ -432,11 +442,11 @@
       },
       "ImageDetectedEntity": {
         "type": "object",
-        "required": ["type", "sub_type", "entity_hash", "box"],
+        "required": ["type", "sub_type", "entity_hash", "confidence", "box"],
         "properties": {
           "type": {
             "type": "string",
-            "enum": ["pii", "secret"]
+            "enum": ["pii", "secret", "profanity"]
           },
           "sub_type": {
             "type": "string"
@@ -444,6 +454,12 @@
           "entity_hash": {
             "type": "string",
             "description": "Lowercase HMAC-SHA-256 digest of the matched OCR text. Matched values are never returned."
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Detector confidence in [0.0, 1.0]."
           },
           "box": {
             "$ref": "#/components/schemas/Box"

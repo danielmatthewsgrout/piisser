@@ -65,11 +65,31 @@ func TestOpenAPIDocument(t *testing.T) {
 	for _, want := range []string{
 		"person", "address", "email", "phone", "ip_address", "payment_card",
 		"ssn", "date_of_birth", "passport", "drivers_license", "iban",
-		"username", "url", "api_secret",
+		"username", "url", "api_secret", "mild", "strong", "slur",
 	} {
 		if !enums[want] {
 			t.Fatalf("missing subtype enum %s", want)
 		}
+	}
+
+	typeEnum := map[string]bool{}
+	for _, v := range entitySchema.Properties["type"].Value.Enum {
+		typeEnum[v.(string)] = true
+	}
+	for _, want := range []string{"pii", "secret", "profanity"} {
+		if !typeEnum[want] {
+			t.Fatalf("missing type enum %s", want)
+		}
+	}
+	if entitySchema.Properties["confidence"] == nil || entitySchema.Properties["confidence"].Value == nil {
+		t.Fatal("missing confidence")
+	}
+	required := map[string]bool{}
+	for _, name := range entitySchema.Required {
+		required[name] = true
+	}
+	if !required["confidence"] {
+		t.Fatal("confidence must be required")
 	}
 
 	startDesc := entitySchema.Properties["start"].Value.Description
@@ -110,6 +130,9 @@ func TestOpenAPIDocument(t *testing.T) {
 	imageEntity := imageProps["detected_entities"].Value.Items.Value
 	if imageEntity.Properties["box"] == nil {
 		t.Fatal("missing image entity box")
+	}
+	if imageEntity.Properties["confidence"] == nil {
+		t.Fatal("missing image entity confidence")
 	}
 	if imageEntity.Properties["text"] != nil {
 		t.Fatal("image response must not contain OCR text")

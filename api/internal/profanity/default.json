@@ -1,0 +1,17 @@
+[
+  { "word": "damn", "severity": "mild" },
+  { "word": "hell", "severity": "mild" },
+  { "word": "crap", "severity": "mild" },
+  { "word": "ass", "severity": "mild" },
+  { "word": "shit", "severity": "strong" },
+  { "word": "fuck", "severity": "strong" },
+  { "word": "bitch", "severity": "strong" },
+  { "word": "bastard", "severity": "strong" },
+  { "word": "asshole", "severity": "strong" },
+  { "word": "dick", "severity": "strong" },
+  { "word": "piss", "severity": "strong" },
+  { "word": "cunt", "severity": "slur" },
+  { "word": "faggot", "severity": "slur" },
+  { "word": "nigger", "severity": "slur" },
+  { "word": "retard", "severity": "slur" }
+]

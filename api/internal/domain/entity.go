@@ -5,8 +5,9 @@ type SubType string
 type Source string
 
 const (
-	EntityTypePII    EntityType = "pii"
-	EntityTypeSecret EntityType = "secret"
+	EntityTypePII       EntityType = "pii"
+	EntityTypeSecret    EntityType = "secret"
+	EntityTypeProfanity EntityType = "profanity"
 )
 
 const (
@@ -24,11 +25,15 @@ const (
 	SubTypeUsername       SubType = "username"
 	SubTypeURL            SubType = "url"
 	SubTypeAPISecret      SubType = "api_secret"
+	SubTypeMild           SubType = "mild"
+	SubTypeStrong         SubType = "strong"
+	SubTypeSlur           SubType = "slur"
 )
 
 const (
-	SourceRegex Source = "regex"
-	SourceModel Source = "model"
+	SourceRegex    Source = "regex"
+	SourceModel    Source = "model"
+	SourceWordlist Source = "wordlist"
 )
 
 type Candidate struct {
@@ -47,6 +52,7 @@ type DetectedEntity struct {
 	Start      int        `json:"start"`
 	End        int        `json:"end"`
 	EntityHash string     `json:"entity_hash"`
+	Confidence float64    `json:"confidence"`
 }
 
 type Response struct {
@@ -67,6 +73,7 @@ type ImageDetectedEntity struct {
 	Type       EntityType `json:"type"`
 	SubType    SubType    `json:"sub_type"`
 	EntityHash string     `json:"entity_hash"`
+	Confidence float64    `json:"confidence"`
 	Box        Box        `json:"box"`
 }
 

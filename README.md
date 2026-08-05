@@ -1,11 +1,13 @@
 # PiiSSER
 
 PiiSSER (PII, Sensitive, and Secret Entity Recognition) accepts bounded ASCII text and
-returns byte ranges for personal information and secrets. It never returns matched values.
+returns byte ranges for personal information, secrets, and profanity. It never returns
+matched values.
 
 Each deployment runs two containers: a Go API gateway on port 8080 and a private
-TensorFlow sidecar bound to loopback (`127.0.0.1:8091`). Regex rules and a
-fine-tuned BERT Small model detect personal information and secrets.
+TensorFlow sidecar bound to loopback (`127.0.0.1:8091`). Regex rules, a
+fine-tuned BERT Small model, and a word-list profanity detector run in the gateway
+merge path.
 
 **Model PII subtypes:** `person`, `address`, `email`, `phone`, `ip_address`,
 `payment_card`, `ssn`, `date_of_birth`, `passport`, `drivers_license`, `iban`,
@@ -15,6 +17,13 @@ fine-tuned BERT Small model detect personal information and secrets.
 `api_secret` (`type: secret`). Validated regex spans win on overlap with the
 model. See
 [docs/superpowers/specs/2026-08-03-faker-kitchen-sink-pii-design.md](docs/superpowers/specs/2026-08-03-faker-kitchen-sink-pii-design.md).
+
+**Profanity:** `type: profanity` with severity subtypes `mild`, `strong`, and `slur`.
+Uses a checked-in word list with separator/leet normalization and small edit-distance
+matching. See
+[docs/superpowers/specs/2026-08-05-profanity-detection-design.md](docs/superpowers/specs/2026-08-05-profanity-detection-design.md).
+
+Every detected entity includes `confidence` in `[0.0, 1.0]`.
 
 The gateway also accepts images at `POST /api/v1/find/image` (PNG, JPEG, WebP):
 English Tesseract OCR runs in-process, then the same detection pipeline runs on
@@ -181,7 +190,8 @@ Example response:
       "sub_type": "email",
       "start": 8,
       "end": 24,
-      "entity_hash": "c61a5cf20f65f4fcff145d3f6db9d51a9d72f0548e747609d863f31ef9212954"
+      "entity_hash": "c61a5cf20f65f4fcff145d3f6db9d51a9d72f0548e747609d863f31ef9212954",
+      "confidence": 1.0
     }
   ]
 }
@@ -215,6 +225,7 @@ Example response:
       "type": "pii",
       "sub_type": "email",
       "entity_hash": "c61a5cf20f65f4fcff145d3f6db9d51a9d72f0548e747609d863f31ef9212954",
+      "confidence": 1.0,
       "box": { "x": 10, "y": 20, "width": 120, "height": 18 }
     }
   ]
@@ -288,6 +299,8 @@ exposed through the Service, Ingress, or Route. The ML sidecar binds to loopback
 | `PIISSER_LISTEN_ADDRESS` | `:8080` | HTTP listen address |
 | `PIISSER_INFERENCE_URL` | `http://127.0.0.1:8091` | Loopback sidecar URL (must be `http` on loopback) |
 | `PIISSER_PATTERNS_FILE` | embedded default | Path to regex rules JSON (optional) |
+| `PIISSER_PROFANITY_LIST` | embedded default | Path to profanity word-list JSON (optional; missing file disables list) |
+| `PIISSER_PROFANITY_MIN_CONFIDENCE` | `0.70` | Minimum confidence to emit a fuzzy profanity match |
 | `PIISSER_HMAC_KEY_FILE` | *(required)* | Path to base64 HMAC key file |
 | `PIISSER_MAX_INPUT_BYTES` | `1048576` | Maximum ASCII / OCR-text size in bytes |
 | `PIISSER_MAX_IMAGE_BYTES` | `10485760` | Maximum image part size for `/find/image` |
