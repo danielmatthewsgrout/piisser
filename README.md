@@ -1,35 +1,77 @@
 # PiiSSER
 
-PiiSSER (PII, Sensitive, and Secret Entity Recognition) accepts bounded ASCII text and
-returns byte ranges for personal information, secrets, and profanity. It never returns
-matched values.
+PiiSSER (PII, Sensitive, and Secret Entity Recognition) accepts bounded ASCII text
+or images and returns **where** personal information, secrets, and profanity appear.
+It never returns matched values—only offsets or image boxes, digests, and confidence.
 
-Each deployment runs two containers: a Go API gateway on port 8080 and a private
-TensorFlow sidecar bound to loopback (`127.0.0.1:8091`). Regex rules, a
-fine-tuned BERT Small model, and a word-list profanity detector run in the gateway
-merge path.
+Each deployment runs two containers:
 
-**Model PII subtypes:** `person`, `address`, `email`, `phone`, `ip_address`,
-`payment_card`, `ssn`, `date_of_birth`, `passport`, `drivers_license`, `iban`,
-`username`, and `url`.
+1. **Go API gateway** (port `8080`) — request validation, limits, HMAC digests, regex
+   rules, word-list profanity detection, OCR, merge, and responses.
+2. **Python TensorFlow sidecar** (loopback `127.0.0.1:8091` only) — BERT Small token
+   classifier for kitchen-sink PII spans.
 
-**Regex also covers:** `email`, `phone`, `ip_address`, `payment_card`, and
-`api_secret` (`type: secret`). Validated regex spans win on overlap with the
-model. See
-[docs/superpowers/specs/2026-08-03-faker-kitchen-sink-pii-design.md](docs/superpowers/specs/2026-08-03-faker-kitchen-sink-pii-design.md).
+## Features
 
-**Profanity:** `type: profanity` with severity subtypes `mild`, `strong`, and `slur`.
-Uses a checked-in word list with separator/leet normalization and small edit-distance
-matching. See
-[docs/superpowers/specs/2026-08-05-profanity-detection-design.md](docs/superpowers/specs/2026-08-05-profanity-detection-design.md).
+| Capability | What it does |
+| --- | --- |
+| ASCII find | `POST /api/v1/find/ascii` — detect entities in ASCII text (byte offsets) |
+| Image find | `POST /api/v1/find/image` — English Tesseract OCR, then the same detectors (image boxes) |
+| Model PII | Thirteen kitchen-sink subtypes from the checked-in schema v3 artifact |
+| Regex PII / secrets | High-precision patterns for email, phone, IP, payment card, API secrets |
+| Profanity | Severity-tagged word list with separator/leet normalization and fuzzy matching |
+| Confidence | Every entity includes `confidence` in `[0.0, 1.0]` |
+| Privacy | Matched text and OCR plaintext never appear in responses or intentional logs |
+| Packaging | Docker Compose, Helm (Kubernetes / OpenShift), hardened read-only containers |
 
-Every detected entity includes `confidence` in `[0.0, 1.0]`.
+Design specs:
 
-The gateway also accepts images at `POST /api/v1/find/image` (PNG, JPEG, WebP):
-English Tesseract OCR runs in-process, then the same detection pipeline runs on
-the OCR text. Responses use image-space boxes and digests — never OCR plaintext
-or matched values. See
-[docs/superpowers/specs/2026-08-03-find-image-ocr-design.md](docs/superpowers/specs/2026-08-03-find-image-ocr-design.md).
+- [Platform design](docs/superpowers/specs/2026-08-02-piisser-platform-design.md)
+- [Kitchen-sink Faker PII](docs/superpowers/specs/2026-08-03-faker-kitchen-sink-pii-design.md)
+- [Image find OCR](docs/superpowers/specs/2026-08-03-find-image-ocr-design.md)
+- [Profanity detection](docs/superpowers/specs/2026-08-05-profanity-detection-design.md)
+
+## Entity taxonomy
+
+| `type` | `sub_type` | Detector |
+| --- | --- | --- |
+| `pii` | `person`, `address`, `email`, `phone`, `ip_address`, `payment_card`, `ssn`, `date_of_birth`, `passport`, `drivers_license`, `iban`, `username`, `url` | TensorFlow model |
+| `pii` | `email`, `phone`, `ip_address`, `payment_card` | Regex (also covered by the model) |
+| `secret` | `api_secret` | Regex only (AWS-style access key / GitHub PAT patterns) |
+| `profanity` | `mild`, `strong`, `slur` | Word-list detector in the gateway |
+
+### Detection pipeline and merge
+
+```text
+input (ASCII bytes or OCR text)
+  -> regex detector
+  -> model detector (loopback sidecar)
+  -> profanity word-list detector
+  -> merge overlapping spans
+  -> HMAC digests + response
+```
+
+Winner rules on overlap:
+
+1. **Regex beats model** for the same overlapping span.
+2. **PII and secret beat profanity** when spans overlap.
+3. Otherwise higher priority, then higher confidence, then longer span, then subtype order.
+4. Final entities are sorted by `start`, then `end`, then `sub_type`.
+
+### Confidence
+
+| Source | `confidence` |
+| --- | --- |
+| Regex / pattern hit | `1.0` |
+| Model hit | Sidecar score (subject to `PIISSER_MODEL_CONFIDENCE`, default `0.80`) |
+| Profanity exact normalized match | `1.0` |
+| Profanity fuzzy match | Decays with edit distance (`1.0 - 0.15 * distance`), floored by `PIISSER_PROFANITY_MIN_CONFIDENCE` (default `0.70`) |
+
+Profanity matching normalizes candidates by stripping separators (`f-u-ck`, `d*amn`) and
+folding basic leetspeak, then allows a small Damerau-Levenshtein distance. It does **not**
+match inside other words and does not fold Unicode/homoglyphs. Override the list with
+`PIISSER_PROFANITY_LIST` (JSON array of `{ "word", "severity" }`). Missing override file
+disables custom list loading; empty env uses the embedded default seed list.
 
 ## Data handling
 
@@ -64,16 +106,19 @@ cd ../api && go mod download
 
 ## Model training and metrics
 
-Train a candidate model into `ml/artifacts.next` (the checked-in `ml/artifacts`
-directory is not overwritten):
+The checked-in release under `ml/artifacts/` is **schema version 3** (27 BIO tags for the
+kitchen-sink PII set). See [ml/artifacts/manifest.json](ml/artifacts/manifest.json) and
+[ml/artifacts/model-card.md](ml/artifacts/model-card.md).
+
+Train a candidate model into `ml/artifacts.next` (does not overwrite the release tree):
 
 ```bash
 make model
 ```
 
-This runs `uv run piisser-train --output artifacts.next --seed 20260802`. Training
-uses deterministic synthetic data only; example text is generated in memory and never
-written to disk.
+This runs `uv run piisser-train --output artifacts.next --seed 20260802`. Training uses
+deterministic Faker (`en_US`) synthetic data only; example text is generated in memory
+and never written to disk.
 
 Validate the checked-in release artifact:
 
@@ -81,8 +126,7 @@ Validate the checked-in release artifact:
 make model-check
 ```
 
-The release gate (enforced by `piisser_ml.metrics.gate_metrics`) requires on the held-out
-synthetic test set:
+Release gate (`piisser_ml.metrics.gate_metrics`) on the held-out synthetic test set:
 
 | Metric | Minimum |
 | --- | --- |
@@ -93,15 +137,10 @@ synthetic test set:
 | Per-entity recall (each model subtype) | 0.80 |
 
 Metrics use exact span and subtype matches. These numbers show the pipeline can learn
-its synthetic task; they do not measure performance on real-world personal data. See
-[ml/artifacts/model-card.md](ml/artifacts/model-card.md) for the checked-in model's
-training settings, evaluation results, and known limitations.
+its synthetic task; they do **not** measure performance on real-world personal data.
 
-Training generates examples with the Faker library (`en_US`) embedded in document
-templates and free prose. The training code targets artifact `schema_version` 3 for
-the kitchen-sink tag set. Confirm the checked-in
-[ml/artifacts/manifest.json](ml/artifacts/manifest.json) before promoting a new
-release model.
+Promote a candidate only after gates pass, then replace `ml/artifacts/` and re-run
+`make model-check`.
 
 ## Docker Compose
 
@@ -120,13 +159,13 @@ curl -sf http://127.0.0.1:8080/health/ready
 Submit ASCII text (exactly one multipart part named `input`):
 
 ```bash
-printf 'Contact ada@example.com for details.' |
+printf 'Contact ada@example.com about that d*amn invoice.' |
   curl --silent --show-error --fail-with-body \
     --form 'input=<-' \
     http://127.0.0.1:8080/api/v1/find/ascii
 ```
 
-Submit an image for OCR then detection:
+Submit an image for OCR then detection (PNG, JPEG, or WebP):
 
 ```bash
 curl --silent --show-error --fail-with-body \
@@ -153,16 +192,19 @@ openssl rand -base64 32 > hmac-key.b64
 ```
 
 Mount the file at `/run/secrets/piisser/hmac-key.b64` and set `PIISSER_HMAC_KEY_FILE`
-to that path. Rotating the key changes subsequent `input_hash` and `entity_hash` values.
+to that path. Rotating the key changes subsequent `input_hash`, `ocr_hash`, and
+`entity_hash` values.
 
 ## API
 
 | Endpoint | Purpose |
 | --- | --- |
-| `POST /api/v1/find/ascii` | Detect PII/secrets in ASCII text (byte offsets) |
-| `POST /api/v1/find/image` | OCR an image, then detect PII/secrets (image boxes) |
-
-Swagger UI: `/api/v1/docs`. OpenAPI document: `/api/v1/openapi.json`.
+| `GET /health/live` | Liveness |
+| `GET /health/ready` | Readiness (includes inference sidecar) |
+| `POST /api/v1/find/ascii` | Detect PII, secrets, and profanity in ASCII text |
+| `POST /api/v1/find/image` | OCR an image, then run the same detectors |
+| `GET /api/v1/openapi.json` | OpenAPI document |
+| `GET /api/v1/docs` | Swagger UI (redirects to `/api/v1/docs/`) |
 
 ### `POST /api/v1/find/ascii`
 
@@ -174,6 +216,7 @@ Swagger UI: `/api/v1/docs`. OpenAPI document: `/api/v1/openapi.json`.
 | Multipart overhead | 64 KiB (65,536 bytes) added to body limit |
 | Accepted bytes | Tab, line feed, carriage return, and `0x20`–`0x7e` |
 | Offsets | Zero-based, half-open byte ranges (`start` inclusive, `end` exclusive) |
+| Entity fields | `type`, `sub_type`, `start`, `end`, `entity_hash`, `confidence` |
 | Entity order | Sorted by `start`, then `end`, then `sub_type` |
 | Digests | Lowercase 64-character HMAC-SHA-256 hex (`input_hash`, `entity_hash`) |
 
@@ -182,7 +225,7 @@ Example response:
 ```json
 {
   "input_hash": "9fc40c9c0dfcae81d89d8f23f56ca240d8f284920887d087822aa623f5608bdf",
-  "bytes_processed": 24,
+  "bytes_processed": 48,
   "elapsed_time_ms": 12,
   "detected_entities": [
     {
@@ -191,6 +234,14 @@ Example response:
       "start": 8,
       "end": 24,
       "entity_hash": "c61a5cf20f65f4fcff145d3f6db9d51a9d72f0548e747609d863f31ef9212954",
+      "confidence": 1.0
+    },
+    {
+      "type": "profanity",
+      "sub_type": "mild",
+      "start": 36,
+      "end": 41,
+      "entity_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "confidence": 1.0
     }
   ]
@@ -205,13 +256,15 @@ Example response:
 | Part content types | `image/png`, `image/jpeg`, `image/webp`, or omitted when magic sniff matches |
 | Max image size | 10 MiB (10,485,760 bytes) default |
 | OCR | English Tesseract CLI in the API process (stdin image; no temp file) |
-| Detection | Same regex + model merge as ascii find, on OCR ASCII text |
+| Detection | Same regex + model + profanity merge as ASCII find, on OCR ASCII text |
+| Entity fields | `type`, `sub_type`, `entity_hash`, `confidence`, `box` |
 | Digests | `ocr_hash` (HMAC of OCR text) and per-entity `entity_hash` |
 | Geometry | `box` with integer `x`, `y`, `width`, `height` (image top-left origin) |
 | Privacy | Never returns OCR plaintext or matched entity values |
 
 Entities without overlapping OCR word boxes are omitted from the image response.
 There are no `start`/`end` fields on image entities; location is the `box` only.
+If OCR mangles obfuscated profanity, misses are expected.
 
 Example response:
 
@@ -299,7 +352,7 @@ exposed through the Service, Ingress, or Route. The ML sidecar binds to loopback
 | `PIISSER_LISTEN_ADDRESS` | `:8080` | HTTP listen address |
 | `PIISSER_INFERENCE_URL` | `http://127.0.0.1:8091` | Loopback sidecar URL (must be `http` on loopback) |
 | `PIISSER_PATTERNS_FILE` | embedded default | Path to regex rules JSON (optional) |
-| `PIISSER_PROFANITY_LIST` | embedded default | Path to profanity word-list JSON (optional; missing file disables list) |
+| `PIISSER_PROFANITY_LIST` | embedded default | Path to profanity word-list JSON (optional; missing file ⇒ empty list / no-op) |
 | `PIISSER_PROFANITY_MIN_CONFIDENCE` | `0.70` | Minimum confidence to emit a fuzzy profanity match |
 | `PIISSER_HMAC_KEY_FILE` | *(required)* | Path to base64 HMAC key file |
 | `PIISSER_MAX_INPUT_BYTES` | `1048576` | Maximum ASCII / OCR-text size in bytes |
@@ -319,6 +372,9 @@ exposed through the Service, Ingress, or Route. The ML sidecar binds to loopback
 
 The API container installs Debian `tesseract-ocr` and English tessdata. See
 [deploy/tessdata/README.md](deploy/tessdata/README.md).
+
+Default regex rules: `api/internal/patterns/default.json`.  
+Default profanity list: `api/internal/profanity/default.json` (also embedded in the binary).
 
 Helm values under `api.*` in `deploy/helm/piisser/values.yaml` map to these variables.
 
@@ -343,15 +399,38 @@ make lint            # go vet and Ruff
 make test            # Go race tests and pytest
 make test-go
 make test-ml
-make model           # train candidate model
-make model-check     # validate checked-in artifacts
+make model           # train candidate model into ml/artifacts.next
+make model-check     # validate checked-in schema v3 artifacts
 make images          # build Docker images
 make compose-up      # start local stack
 make compose-down    # stop local stack
 make helm-check      # Helm lint and chart contract test
-make e2e             # end-to-end security and API smoke test
-make verify          # all of the above checks in order
+make e2e             # compose e2e suite (bash): build/up, API, hardening, cleanup
+make e2e-ps          # same suite via PowerShell (pwsh -File tests/e2e.ps1)
+make verify          # all of the above checks in order (uses bash e2e)
 ```
 
 `make verify` runs format checks, lint, unit tests, artifact checks, image builds, Helm
-checks, and end-to-end tests. Run it from a clean checkout after installing prerequisites.
+checks, and end-to-end tests. Run it from a clean checkout after installing prerequisites
+and fetching Git LFS model weights.
+
+### Compose end-to-end suite
+
+Both drivers exercise the same checks against a throwaway Compose project:
+
+1. `docker compose up -d --build`
+2. Wait for `GET /health/ready`
+3. Happy-path ASCII find (PII, secret, masked mild profanity) + response assertions
+4. Error cases: empty `400`, oversized `413`, non-ASCII `422`, malformed multipart `400`
+5. Container log leak checks (matched values and digests)
+6. Hardening inspect (read-only rootfs, drop ALL caps, non-root user)
+7. Confirm ML port `8091` is not reachable on the host
+8. `docker compose down --volumes --remove-orphans` on exit
+
+| Shell | Command |
+| --- | --- |
+| Bash | `bash tests/e2e.sh` or `make e2e` |
+| PowerShell | `pwsh -File tests/e2e.ps1` or `make e2e-ps` |
+
+Shared assertion helpers live in `tests/e2e_assert_*.py` so bash and PowerShell stay in sync.
+Requires Docker Compose, `curl` / `curl.exe`, and Python 3.

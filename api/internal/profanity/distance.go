@@ -4,7 +4,7 @@ func MaxDistance(wordLen int) int {
 	switch {
 	case wordLen < 4:
 		return 0
-	case wordLen < 6:
+	case wordLen < 8:
 		return 1
 	default:
 		return 2

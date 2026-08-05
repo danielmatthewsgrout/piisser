@@ -1,4 +1,4 @@
-.PHONY: format format-check lint test test-go test-ml model model-check images compose-up compose-down helm-check e2e verify
+.PHONY: format format-check lint test test-go test-ml model model-check images compose-up compose-down helm-check e2e e2e-ps verify
 
 format:
 	cd api && gofmt -w .
@@ -42,5 +42,8 @@ helm-check:
 
 e2e:
 	bash tests/e2e.sh
+
+e2e-ps:
+	pwsh -File tests/e2e.ps1
 
 verify: format-check lint test model-check images helm-check e2e

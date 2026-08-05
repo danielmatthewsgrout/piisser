@@ -15,7 +15,7 @@ func TestDamerauLevenshtein(t *testing.T) {
 }
 
 func TestMaxDistanceAndConfidence(t *testing.T) {
-	if MaxDistance(3) != 0 || MaxDistance(4) != 1 || MaxDistance(8) != 2 {
+	if MaxDistance(3) != 0 || MaxDistance(4) != 1 || MaxDistance(6) != 1 || MaxDistance(8) != 2 {
 		t.Fatalf("unexpected budgets")
 	}
 	if ConfidenceForDistance(0) != 1.0 || ConfidenceForDistance(1) != 0.85 {

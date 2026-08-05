@@ -73,3 +73,25 @@ func TestDefaultListDetectsMaskedMildTerm(t *testing.T) {
 		t.Fatalf("span %q", input[got[0].Start:got[0].End])
 	}
 }
+
+func TestDetectorDoesNotFuzzyMatchRecordToRetard(t *testing.T) {
+	d := NewDetector([]Entry{
+		{Word: "retard", Severity: domain.SubTypeSlur},
+	}, 0.70)
+	if got := d.Find([]byte("Person gamma record: Ada")); len(got) != 0 {
+		t.Fatalf("false positive: %#v", got)
+	}
+}
+
+func TestDefaultListDoesNotFlagE2ERecordWording(t *testing.T) {
+	entries, err := DefaultList()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := NewDetector(entries, 0.70)
+	input := []byte("Person gamma record: Ada Lovelace. Address gamma record: 4 Northstar Lane.")
+	got := d.Find(input)
+	if len(got) != 0 {
+		t.Fatalf("unexpected hits: %#v", got)
+	}
+}
